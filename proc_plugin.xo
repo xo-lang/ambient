@@ -1,0 +1,285 @@
+// Out-of-process stdio plugin host for Ambient.
+//
+// Bridges any external executable speaking newline-delimited JSON-RPC 2.0 over
+// stdin/stdout into Ambient's in-process service shadowing stacks, prioritized
+// interceptor pipelines, event bus, and LIFO EffectScope lifecycle.
+//
+// Because the child process is owned by a dedicated actor loop communicating
+// over `Chan`, the core Ambient runtime remains purely `uses sync` while
+// concurrent callers are automatically serialized on the wire.
+use std/json
+
+/// Configuration for an external out-of-process stdio plugin.
+pub struct StdioPluginConfig {
+  pub name: Str
+  pub command: Str
+  pub args: List[Str] = []
+  pub workdir: Str = ""
+  pub env: List[(Str, Str)] = []
+  pub coeffects: CoeffectSpec = CoeffectSpec{}
+  pub config: json.Value = json.Value.Object(fields: [])
+  pub timeout_ms: Int = 20000
+}
+
+/// Service entry declared by an external plugin manifest.
+pub struct ManifestService {
+  pub name: Str
+  pub priority: Int = 0
+}
+
+/// Interceptor hook entry declared by an external plugin manifest.
+pub struct ManifestHook {
+  pub hook: Str
+  pub priority: Int = 0
+}
+
+/// Parsed response from a plugin's `ambient/manifest` RPC handshake.
+pub struct PluginManifest {
+  pub services: List[ManifestService]
+  pub hooks: List[ManifestHook]
+  pub events: List[Str]
+  pub meta: json.Value
+}
+
+enum ProcReq {
+  Call(method: Str, params: json.Value, reply: Chan[Result[json.Value, Str]])
+  Notify(method: Str, params: json.Value)
+  Shutdown
+}
+
+/// Live handle to a mounted out-of-process stdio plugin.
+pub struct StdioPluginHandle {
+  pub plugin_id: Int
+  pub name: Str
+  pub manifest: PluginManifest
+  req_ch: Chan[ProcReq]
+}
+
+fn proc_rpc_req_line(id: Int, method: Str, params: json.Value) -> Str {
+  jobj([
+    ("jsonrpc", jstr("2.0")),
+    ("id", jint(id)),
+    ("method", jstr(method)),
+    ("params", params),
+  ]).encode() + "\n"
+}
+
+fn proc_rpc_notify_line(method: Str, params: json.Value) -> Str {
+  jobj([
+    ("jsonrpc", jstr("2.0")),
+    ("method", jstr(method)),
+    ("params", params),
+  ]).encode() + "\n"
+}
+
+fn proc_rpc_exchange(
+  child: Child,
+  clock: Clock,
+  id: Int,
+  method: Str,
+  params: json.Value,
+  timeout_ms: Int,
+) -> json.Value ! Str uses (clock, proc) {
+  let line = proc_rpc_req_line(id, method, params)
+  child.write(line.bytes()) ?? e => return Err("stdio plugin write (${method}): ${e}")
+  let dur = if timeout_ms > 0 { Duration.from_millis(timeout_ms) } else { 20s }
+  child.set_read_deadline(clock, Some(clock.now() + dur))
+  for _ in 0..32 {
+    let maybe_ln = child.read_line() ?? e => return Err("stdio plugin read (${method}): ${e}")
+    let resp_ln = match maybe_ln {
+      Some(s) => s.trim()
+      None => return Err("stdio plugin EOF waiting for ${method}")
+    }
+    if resp_ln == "" {
+      continue
+    }
+    let v = json.parse_value(resp_ln) ?? _ => continue
+    match v.get("id") {
+      Some(json.Value.Int(rid)) => {
+        if rid == id {
+          match v.get("error") {
+            Some(err_v) => return Err("stdio plugin error (${method}): ${err_v.encode()}")
+            None => return Ok(v.get("result") ?? jobj([]))
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  Err("stdio plugin timeout/no response for ${method}")
+}
+
+/// Parse an `ambient/manifest` JSON result into a `PluginManifest`.
+pub fn parse_plugin_manifest(v: json.Value) -> PluginManifest {
+  var services: List[ManifestService] = []
+  match v.get("services") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        match it {
+          json.Value.Str(s) => if s != "" { services.push(ManifestService{name: s, priority: 0}) }
+          json.Value.Object(_) => {
+            let sn = get_str(it, "name")
+            if sn != "" {
+              services.push(ManifestService{name: sn, priority: get_int(it, "priority", 0)})
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  var hooks: List[ManifestHook] = []
+  match v.get("hooks") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        match it {
+          json.Value.Str(s) => if s != "" { hooks.push(ManifestHook{hook: s, priority: 0}) }
+          json.Value.Object(_) => {
+            let hn = get_str(it, "hook")
+            if hn != "" {
+              hooks.push(ManifestHook{hook: hn, priority: get_int(it, "priority", 0)})
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  var events: List[Str] = []
+  match v.get("events") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        match it {
+          json.Value.Str(s) => if s != "" { events.push(s) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  PluginManifest{
+    services: services,
+    hooks: hooks,
+    events: events,
+    meta: v.get("meta") ?? jobj([]),
+  }
+}
+
+/// Drive a spawned stdio plugin's actor loop until `Shutdown` is received (usually
+/// run inside a `scope` task). Ensures the child process is killed and reaped on exit.
+pub fn run_stdio_plugin_actor(
+  child: Child,
+  clock: Clock,
+  req_ch: Chan[ProcReq],
+  timeout_ms: Int,
+) uses (clock, proc) {
+  var rpc_id = 10
+  defer {
+    let _ = child.write(proc_rpc_notify_line("ambient/shutdown", jobj([])).bytes()).ignore_err("stdio plugin shutdown notify")
+    child.kill()
+    let _ = child.wait().ignore_err("stdio plugin wait")
+  }
+  while true {
+    match req_ch.recv() {
+      Some(ProcReq.Call(method: method, params: params, reply: reply_ch)) => {
+        rpc_id = rpc_id + 1
+        let res = proc_rpc_exchange(child, clock, rpc_id, method, params, timeout_ms)
+        let _ = reply_ch.send(res)
+      }
+      Some(ProcReq.Notify(method: method, params: params)) => {
+        let _ = child.write(proc_rpc_notify_line(method, params).bytes()).ignore_err("stdio plugin notify")
+      }
+      Some(ProcReq.Shutdown) | None => break
+    }
+  }
+}
+
+/// Spawn an external stdio plugin process, run its `ambient/manifest` handshake,
+/// and return `(child, manifest, req_ch)` ready to mount via `mount_stdio_bridge`
+/// and drive via `run_stdio_plugin_actor`.
+pub fn start_stdio_plugin(
+  proc: Proc,
+  clock: Clock,
+  cfg: StdioPluginConfig,
+) -> (Child, PluginManifest, Chan[ProcReq]) ! Str uses (clock, proc) {
+  if cfg.command.trim() == "" {
+    return Err("stdio plugin '${cfg.name}' missing command")
+  }
+  var cmd = proc.cmd(cfg.command, cfg.args)
+  if cfg.workdir != "" {
+    cmd = cmd.dir(cfg.workdir)
+  }
+  for (k, v) in cfg.env {
+    cmd = cmd.set_env(k, v)
+  }
+  let child = cmd.spawn() ?? e => return Err("spawn stdio plugin '${cfg.name}': ${e}")
+  let manifest_v = match proc_rpc_exchange(child, clock, 1, "ambient/manifest", jobj([("name", jstr(cfg.name)), ("config", cfg.config)]), cfg.timeout_ms) {
+    Ok(v) => v
+    Err(e) => {
+      child.kill()
+      let _ = child.wait().ignore_err("wait failed stdio plugin")
+      return Err(e)
+    }
+  }
+  let manifest = parse_plugin_manifest(manifest_v)
+  let req_ch: Chan[ProcReq] = Chan.new(32)
+  Ok((child, manifest, req_ch))
+}
+
+/// Mount an already-started stdio plugin onto `rt`. All declared services,
+/// interceptor hooks, event listeners, and metadata are registered on the plugin's
+/// `EffectScope`, and disposing the plugin automatically sends `Shutdown` to the
+/// actor to terminate and reap the child process.
+pub fn mount_stdio_bridge(
+  rt: Ambient,
+  cfg: StdioPluginConfig,
+  manifest: PluginManifest,
+  req_ch: Chan[ProcReq],
+) -> StdioPluginHandle ! Str uses sync {
+  let shutdown_sent = Atomic.new(false)
+  let pid = rt.mount(PluginSpec{
+    name: cfg.name,
+    coeffects: cfg.coeffects,
+    config: cfg.config,
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.effect("stdio_shutdown:${cfg.name}", fn() {
+        if !shutdown_sent.get() {
+          shutdown_sent.set(true)
+          let _ = req_ch.send(ProcReq.Shutdown)
+        }
+      })
+      let _ = ctx.provide("plugin_meta:${cfg.name}", manifest.meta)
+      for svc in manifest.services {
+        let sname = svc.name
+        let _ = ctx.provide_fn(sname, fn(inp: json.Value) -> json.Value ! Str uses sync {
+          let rch: Chan[Result[json.Value, Str]] = Chan.new(1)
+          let _ = req_ch.send(ProcReq.Call(method: "ambient/service", params: jobj([("name", jstr(sname)), ("input", inp)]), reply: rch))
+          rch.recv() ?? Err("stdio plugin actor closed")
+        }, svc.priority)
+      }
+      for hk in manifest.hooks {
+        let hname = hk.hook
+        let _ = ctx.intercept(hname, hk.priority, fn(inp: json.Value) -> json.Value ! Str uses sync {
+          let rch: Chan[Result[json.Value, Str]] = Chan.new(1)
+          let _ = req_ch.send(ProcReq.Call(method: "ambient/hook", params: jobj([("hook", jstr(hname)), ("payload", inp)]), reply: rch))
+          rch.recv() ?? Err("stdio plugin actor closed")
+        })
+      }
+      for ev_name in manifest.events {
+        let ename = ev_name
+        let _ = ctx.on(ename, fn(payload: json.Value) {
+          let _ = req_ch.send(ProcReq.Notify(method: "ambient/event", params: jobj([("event", jstr(ename)), ("payload", payload)])))
+        })
+      }
+      Ok(())
+    },
+  })?
+  Ok(StdioPluginHandle{
+    plugin_id: pid,
+    name: cfg.name,
+    manifest: manifest,
+    req_ch: req_ch,
+  })
+}

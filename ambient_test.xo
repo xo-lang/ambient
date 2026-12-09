@@ -381,3 +381,44 @@ test "concurrent emit, call_service, and set_label stay deadlock-free and consis
   expect(hits.get()) == 40
   rt.shutdown()
 }
+
+test "out-of-process stdio plugin shadows services, intercepts hooks, and reverts cleanly on dispose" uses (clock, fs, proc) {
+  let tmp = "/tmp/xo_ambient_stdio_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup stdio plugin test") }
+  let script = "${tmp}/plugin.sh"
+  let sh_body = "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"ambient/manifest\"'*)\n      echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"services\":[{\"name\":\"tool:Greet\",\"priority\":10}],\"hooks\":[{\"hook\":\"prompt\",\"priority\":5}],\"events\":[\"ping\"],\"meta\":{\"version\":\"1\"}}}'\n      ;;\n    *'\"ambient/service\"'*)\n      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":\"external:ok\"}\\n' \"$id\"\n      ;;\n    *'\"ambient/hook\"'*)\n      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"text\":\"intercepted\"}}\\n' \"$id\"\n      ;;\n    *'\"ambient/shutdown\"'*)\n      exit 0\n      ;;\n  esac\ndone\n"
+  os.fs.write(script, sh_body.bytes())?
+  let chm = os.proc.cmd("chmod", ["+x", script]).output()?
+  expect(chm.code) == 0
+
+  let rt = new_ambient()
+  let _base = rt.mount(PluginSpec{
+    name: "core",
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("tool:Greet", fn(_v: json.Value) -> json.Value ! Str uses sync {
+        Ok(jstr("builtin:ok"))
+      }, 0)
+      Ok(())
+    },
+  })?
+  expect(rt.call_service("tool:Greet", jobj([]))?) == jstr("builtin:ok")
+
+  let cfg = StdioPluginConfig{name: "ext-greet", command: script}
+  let (child, manifest, req_ch) = start_stdio_plugin(os.proc, os.clock, cfg)?
+  expect(manifest.services.len()) == 1
+  expect(manifest.hooks.len()) == 1
+  scope sc {
+    sc.spawn(fn() {
+      run_stdio_plugin_actor(child, os.clock, req_ch, cfg.timeout_ms)
+    })
+    let handle = mount_stdio_bridge(rt, cfg, manifest, req_ch)?
+    expect(rt.call_service("tool:Greet", jobj([]))?) == jstr("external:ok")
+    let pipe_out = rt.run_pipeline("prompt", jobj([("text", jstr("raw"))]))?
+    expect(get_str(pipe_out, "text")) == "intercepted"
+    rt.emit("ping", jstr("hi"))
+    // Disposing the stdio plugin cleanly shuts down the actor/child and restores builtin:ok!
+    rt.dispose_plugin(handle.plugin_id)
+    expect(rt.call_service("tool:Greet", jobj([]))?) == jstr("builtin:ok")
+  }
+}
