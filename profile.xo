@@ -1,0 +1,207 @@
+// Declarative layered profiles & configuration reconciliation.
+//
+// Stacks profile layers sequentially (e.g. base bundle -> project patch ->
+// user patch -> CLI overlay) and reconciles the live `Ambient` runtime against
+// the resulting desired plugin rows (mount added, reconfigure changed, dispose
+// removed/disabled).
+use std/json
+
+/// One declarative plugin entry inside a profile layer.
+pub struct PluginRow {
+  pub name: Str
+  pub enabled: Bool = true
+  pub config: json.Value = json.Value.Object(fields: [])
+}
+
+/// Named configuration layer (e.g. "base", "project", "user", "cli").
+pub struct ProfileLayer {
+  pub label: Str
+  pub rows: List[PluginRow]
+}
+
+/// Factory constructing a `PluginSpec` from its merged JSON configuration.
+pub struct PluginFactory {
+  pub name: Str
+  pub build: fn(json.Value) -> PluginSpec
+}
+
+/// Summary of actions taken by `reconcile_profile`.
+pub struct ReconcileReport {
+  pub mounted: List[Str]
+  pub reconfigured: List[Str]
+  pub disposed: List[Str]
+  pub unchanged: List[Str]
+} derive Json
+
+/// Recursively merge JSON objects (`patch` keys override `base` keys; non-objects
+/// replace `base` directly).
+pub fn deep_merge_json(base: json.Value, patch: json.Value) -> json.Value {
+  match (base, patch) {
+    (json.Value.Object(bf), json.Value.Object(pf)) => {
+      var order: List[Str] = []
+      var vals: Map[Str, json.Value] = {}
+      for (k, v) in bf {
+        if !vals.contains(k) {
+          order.push(k)
+        }
+        vals.put(k, v)
+      }
+      for (k, pv) in pf {
+        match vals.get(k) {
+          Some(bv) => vals.put(k, deep_merge_json(bv, pv))
+          None => {
+            order.push(k)
+            vals.put(k, pv)
+          }
+        }
+      }
+      var merged: List[(Str, json.Value)] = []
+      for k in order {
+        match vals.get(k) {
+          Some(v) => merged.push((k, v))
+          None => {}
+        }
+      }
+      jobj(merged)
+    }
+    (_, other) => other
+  }
+}
+
+/// Merge multiple profile layers in order. Higher layers can enable/disable
+/// earlier plugins or deep-merge their `config` objects while preserving order.
+pub fn merge_profile_layers(layers: List[ProfileLayer]) -> List[PluginRow] {
+  var order: List[Str] = []
+  var by_name: Map[Str, PluginRow] = {}
+  for layer in layers {
+    for row in layer.rows {
+      match by_name.get(row.name) {
+        Some(prev) => {
+          let merged_cfg = deep_merge_json(prev.config, row.config)
+          by_name.put(row.name, PluginRow{
+            name: row.name,
+            enabled: row.enabled,
+            config: merged_cfg,
+          })
+        }
+        None => {
+          order.push(row.name)
+          by_name.put(row.name, row)
+        }
+      }
+    }
+  }
+  var out: List[PluginRow] = []
+  for name in order {
+    match by_name.get(name) {
+      Some(r) => out.push(r)
+      None => {}
+    }
+  }
+  out
+}
+
+/// Parse a JSON array of plugin rows (`[{"name":"...","enabled":true,"config":{...}}]`)
+/// into a `ProfileLayer`.
+pub fn parse_profile_layer(label: Str, raw_json: Str) -> ProfileLayer ! Str {
+  let v = json.parse_value(raw_json) ?? e => return Err("invalid profile JSON (${label}): ${e}")
+  let items = match v {
+    json.Value.List(xs) => xs
+    json.Value.Object(_) => match v.get("plugins") {
+      Some(json.Value.List(xs)) => xs
+      _ => return Err("profile JSON (${label}) must be an array or object with 'plugins' array")
+    }
+    _ => return Err("profile JSON (${label}) must be an array or object")
+  }
+  var rows: List[PluginRow] = []
+  for it in items {
+    let name = get_str(it, "name").trim()
+    if name == "" {
+      return Err("profile entry missing non-empty 'name' in ${label}")
+    }
+    let enabled = get_bool(it, "enabled", true)
+    let cfg = it.get("config") ?? jobj([])
+    rows.push(PluginRow{name: name, enabled: enabled, config: cfg})
+  }
+  Ok(ProfileLayer{label: label, rows: rows})
+}
+
+/// Tracked reconciliation state mapping plugin name -> `(plugin_id, encoded_config)`.
+pub struct ProfileState {
+  pub mounted: Map[Str, (Int, Str)] = {}
+}
+
+pub fn new_profile_state() -> ProfileState {
+  ProfileState{}
+}
+
+/// Reconcile a live `Ambient` runtime against declarative `rows`:
+/// - Disposes previously mounted plugins that are now absent or `enabled: false`.
+/// - Transactionally reconfigures mounted plugins whose merged config changed.
+/// - Mounts newly enabled plugins via `factories`.
+pub fn reconcile_profile(
+  rt: Ambient,
+  var ps: ProfileState,
+  factories: Map[Str, PluginFactory],
+  rows: List[PluginRow],
+) -> ReconcileReport ! Str uses sync {
+  var desired: Map[Str, PluginRow] = {}
+  var desired_order: List[Str] = []
+  for row in rows {
+    if row.enabled {
+      desired.put(row.name, row)
+      desired_order.push(row.name)
+    }
+  }
+
+  var disposed: List[Str] = []
+  var to_drop: List[Str] = []
+  for (name, _) in ps.mounted {
+    if !desired.contains(name) {
+      to_drop.push(name)
+    }
+  }
+  for name in to_drop {
+    match ps.mounted.get(name) {
+      Some((pid, _)) => {
+        rt.dispose_plugin(pid)
+        let _ = ps.mounted.remove(name)
+        disposed.push(name)
+      }
+      None => {}
+    }
+  }
+
+  var mounted: List[Str] = []
+  var reconfigured: List[Str] = []
+  var unchanged: List[Str] = []
+  for name in desired_order {
+    let row = desired.get(name) ?? continue
+    let enc = row.config.encode()
+    match ps.mounted.get(name) {
+      Some((pid, prev_enc)) => {
+        if prev_enc == enc {
+          unchanged.push(name)
+        } else {
+          rt.reconfigure(pid, row.config)?
+          ps.mounted.put(name, (pid, enc))
+          reconfigured.push(name)
+        }
+      }
+      None => {
+        let fac = factories.get(name) ?? return Err("unknown plugin factory: ${name}")
+        let spec = (fac.build)(row.config)
+        let pid = rt.mount(spec)?
+        ps.mounted.put(name, (pid, enc))
+        mounted.push(name)
+      }
+    }
+  }
+
+  Ok(ReconcileReport{
+    mounted: mounted,
+    reconfigured: reconfigured,
+    disposed: disposed,
+    unchanged: unchanged,
+  })
+}

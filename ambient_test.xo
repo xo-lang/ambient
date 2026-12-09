@@ -1,0 +1,383 @@
+// Comprehensive unit and concurrency tests for Ambient (revertible effects,
+// reactive coeffects, service shadowing stacks, transactional hot-reconfiguration,
+// nested scopes, prioritized pipelines, declarative profile reconciliation, and
+// multi-task concurrency safety).
+use std/json
+
+test "EffectScope unwinds revertible effects in strict LIFO order and is idempotent" {
+  let log = Mutex.new("")
+  let sc = new_effect_scope(1, "demo")
+  let _ = sc.add("first", fn() {
+    let _ = log.with(fn(var s: Str) { s = s + "1"; 0 })
+  })
+  let e2 = sc.add("second", fn() {
+    let _ = log.with(fn(var s: Str) { s = s + "2"; 0 })
+  })
+  let _ = sc.add("third", fn() {
+    let _ = log.with(fn(var s: Str) { s = s + "3"; 0 })
+  })
+  expect(sc.len()) == 3
+  // Reverting a single effect removes only that effect and runs its inverse immediately.
+  expect(sc.revert(e2)) == true
+  expect(sc.revert(e2)) == false
+  expect(log.with(fn(s: Str) -> Str { s })) == "2"
+  expect(sc.len()) == 2
+
+  // Remaining effects unwind LIFO (3 then 1).
+  expect(sc.dispose()) == 2
+  expect(sc.dispose()) == 0
+  expect(sc.is_disposed()) == true
+  expect(log.with(fn(s: Str) -> Str { s })) == "231"
+
+  // Adding an effect to an already-disposed scope invokes undo immediately.
+  let late_id = sc.add("late", fn() {
+    let _ = log.with(fn(var s: Str) { s = s + "L"; 0 })
+  })
+  expect(late_id) == 0
+  expect(log.with(fn(s: Str) -> Str { s })) == "231L"
+}
+
+test "transactional mount rolls back partial effects when apply returns Err" {
+  let rt = new_ambient()
+  let unwound = Atomic.new(0)
+  let res = rt.mount(PluginSpec{
+    name: "flaky",
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.provide("ghost_svc", jstr("should_not_leak"))
+      let _ = ctx.on("ping", fn(_v: json.Value) {
+        let _ = unwound.add(100)
+      })
+      let _ = ctx.effect("cleanup", fn() {
+        let _ = unwound.add(1)
+      })
+      Err("boom during init")
+    },
+  })
+  expect(res.is_err()) == true
+  expect(unwound.get()) == 1
+  // Neither the service nor the event listener leaked.
+  expect(rt.get_service("ghost_svc").is_none()) == true
+  rt.emit("ping", jstr("hi"))
+  expect(unwound.get()) == 1
+  let st = rt.status()
+  expect(st.len()) == 1
+  expect(st[0].state) == "failed"
+  expect(st[0].last_error) == "boom during init"
+  expect(st[0].active_effects) == 0
+}
+
+test "reactive coeffects activate on service arrival, cascade deactivation, and re-activate" {
+  let rt = new_ambient()
+  let trace = Mutex.new("")
+
+  // Mount consumer BEFORE its required service exists -> stays Pending!
+  let cons_id = rt.mount(PluginSpec{
+    name: "consumer",
+    coeffects: require_services(["db"]),
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = trace.with(fn(var s: Str) { s = s + "+cons"; 0 })
+      let _ = ctx.effect("cons_down", fn() {
+        let _ = trace.with(fn(var s: Str) { s = s + "-cons"; 0 })
+      })
+      let _ = ctx.provide("cache", jstr("warm"))
+      Ok(())
+    },
+  })?
+
+  // Downstream plugin depends on `cache` (transitive chain: db -> consumer -> ui).
+  let _ui_id = rt.mount(PluginSpec{
+    name: "ui",
+    coeffects: require_services(["cache"]),
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = trace.with(fn(var s: Str) { s = s + "+ui"; 0 })
+      let _ = ctx.effect("ui_down", fn() {
+        let _ = trace.with(fn(var s: Str) { s = s + "-ui"; 0 })
+      })
+      Ok(())
+    },
+  })?
+
+  // Both are pending, and status() explains exactly why!
+  let st0 = rt.status()
+  expect(st0[0].state) == "pending"
+  expect(st0[0].missing_services) == ["db"]
+  expect(st0[1].state) == "pending"
+  expect(st0[1].missing_services) == ["cache"]
+
+  // Mounting `db` provider activates consumer AND transitively activates ui!
+  let db1 = rt.mount(PluginSpec{
+    name: "sqlite",
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.provide("db", jstr("sqlite://mem"))
+      Ok(())
+    },
+  })?
+  expect(trace.with(fn(s: Str) -> Str { s })) == "+cons+ui"
+  expect(rt.get_service("cache")) == Some(jstr("warm"))
+
+  // Disposing `db` cascades causal deactivation: consumer loses `db` -> removes `cache` -> ui loses `cache`.
+  rt.dispose_plugin(db1)
+  expect(trace.with(fn(s: Str) -> Str { s })) == "+cons+ui-cons-ui"
+  expect(rt.get_service("cache").is_none()) == true
+
+  // Mounting a replacement `db` provider automatically re-activates the whole chain!
+  let _db2 = rt.mount(PluginSpec{
+    name: "postgres",
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.provide("db", jstr("pg://local"))
+      Ok(())
+    },
+  })?
+  expect(trace.with(fn(s: Str) -> Str { s })) == "+cons+ui-cons-ui+cons+ui"
+  expect(cons_id > 0) == true
+  rt.shutdown()
+}
+
+test "spatial ambient labels automatically toggle plugins (e.g. edit vs plan mode)" {
+  let rt = new_ambient({"mode": "edit"})
+  let write_active = Atomic.new(false)
+  let plan_active = Atomic.new(false)
+
+  let _ = rt.mount(PluginSpec{
+    name: "mutating_tools",
+    coeffects: CoeffectSpec{labels: {"mode": "edit"}, forbidden_labels: {"read_only": "true"}},
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      write_active.set(true)
+      let _ = ctx.effect("off", fn() { write_active.set(false) })
+      let _ = ctx.provide_fn("tool:Write", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        Ok(jobj([("wrote", inp)]))
+      })
+      Ok(())
+    },
+  })?
+  let _ = rt.mount(PluginSpec{
+    name: "plan_banner",
+    coeffects: require_labels({"mode": "plan"}),
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      plan_active.set(true)
+      let _ = ctx.effect("off", fn() { plan_active.set(false) })
+      Ok(())
+    },
+  })?
+
+  expect(write_active.get()) == true
+  expect(plan_active.get()) == false
+  expect(rt.call_service("tool:Write", jstr("a.xo")).is_ok()) == true
+
+  // Switching to plan mode unmounts mutating_tools and mounts plan_banner!
+  rt.set_label("mode", "plan")
+  expect(write_active.get()) == false
+  expect(plan_active.get()) == true
+  expect(rt.call_service("tool:Write", jstr("a.xo")).is_err()) == true
+
+  // Switching back to edit + setting forbidden read_only label keeps write_tools off.
+  rt.set_label("read_only", "true")
+  rt.set_label("mode", "edit")
+  expect(write_active.get()) == false
+  expect(plan_active.get()) == false
+  rt.delete_label("read_only")
+  expect(write_active.get()) == true
+
+  // Scoped ctx.set_label automatically restores the previous ambient label on unload!
+  let temp_id = rt.mount(PluginSpec{
+    name: "temp_plan_override",
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.set_label("mode", "plan")
+      Ok(())
+    },
+  })?
+  expect(rt.get_label("mode")) == Some("plan")
+  expect(plan_active.get()) == true
+  rt.dispose_plugin(temp_id)
+  expect(rt.get_label("mode")) == Some("edit")
+  expect(write_active.get()) == true
+  expect(rt.active_services().contains("tool:Write")) == true
+}
+
+test "service shadowing stack lets override plugins replace tools and revert cleanly" {
+  let rt = new_ambient()
+  let _base = rt.mount(PluginSpec{
+    name: "core-tools",
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("tool:Read", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        Ok(jstr("core:" + get_str(inp, "path")))
+      }, 0)
+      Ok(())
+    },
+  })?
+  let r1 = rt.call_service("tool:Read", jobj([("path", jstr("a.xo"))]))?
+  expect(r1) == jstr("core:a.xo")
+
+  // Higher-priority plugin shadows tool:Read (like fast-ops replacing default tools).
+  let fast_id = rt.mount(PluginSpec{
+    name: "fast-ops",
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("tool:Read", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        Ok(jstr("fast:" + get_str(inp, "path")))
+      }, 10)
+      Ok(())
+    },
+  })?
+  let r2 = rt.call_service("tool:Read", jobj([("path", jstr("a.xo"))]))?
+  expect(r2) == jstr("fast:a.xo")
+
+  // Unloading fast-ops automatically restores core-tools underneath!
+  rt.dispose_plugin(fast_id)
+  let r3 = rt.call_service("tool:Read", jobj([("path", jstr("a.xo"))]))?
+  expect(r3) == jstr("core:a.xo")
+}
+
+test "transactional reconfigure hot-swaps config and rolls back cleanly on error" {
+  let rt = new_ambient()
+  let pid = rt.mount(PluginSpec{
+    name: "greeter",
+    config: jobj([("prefix", jstr("hi"))]),
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let pref = get_str(ctx.config, "prefix")
+      if pref == "BAD" {
+        return Err("forbidden prefix")
+      }
+      let _ = ctx.provide_fn("greet", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        Ok(jstr("${pref}, ${get_str(inp, "who")}"))
+      })
+      Ok(())
+    },
+  })?
+
+  expect(rt.call_service("greet", jobj([("who", jstr("xo"))]))?) == jstr("hi, xo")
+
+  // Valid hot-swap updates service immediately.
+  rt.reconfigure(pid, jobj([("prefix", jstr("hello"))]))?
+  expect(rt.call_service("greet", jobj([("who", jstr("xo"))]))?) == jstr("hello, xo")
+
+  // Invalid hot-swap rolls back transactionally to "hello"!
+  let bad = rt.reconfigure(pid, jobj([("prefix", jstr("BAD"))]))
+  expect(bad.is_err()) == true
+  expect(rt.call_service("greet", jobj([("who", jstr("xo"))]))?) == jstr("hello, xo")
+}
+
+test "nested ctx.fork and prioritized interceptor pipelines unwind cleanly" {
+  let rt = new_ambient()
+  let child_cleaned = Atomic.new(false)
+  let parent_id = rt.mount(PluginSpec{
+    name: "parent",
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.intercept("prompt", 20, fn(v: json.Value) -> json.Value ! Str uses sync {
+        Ok(jstr(get_str(v, "text") + "|parent"))
+      })
+      let _ = ctx.fork(PluginSpec{
+        name: "child",
+        apply: fn(cctx: Context) -> () ! Str uses sync {
+          let _ = cctx.effect("child_undo", fn() { child_cleaned.set(true) })
+          let _ = cctx.intercept("prompt", 5, fn(v: json.Value) -> json.Value ! Str uses sync {
+            Ok(jobj([("text", jstr(get_str(v, "text") + "|child"))]))
+          })
+          Ok(())
+        },
+      })?
+      Ok(())
+    },
+  })?
+
+  // Priority 5 (child) runs before priority 20 (parent).
+  let out = rt.run_pipeline("prompt", jobj([("text", jstr("start"))]))?
+  expect(out) == jstr("start|child|parent")
+
+  // Disposing parent automatically disposes child and clears both interceptors.
+  rt.dispose_plugin(parent_id)
+  expect(child_cleaned.get()) == true
+  let out2 = rt.run_pipeline("prompt", jobj([("text", jstr("start"))]))?
+  expect(get_str(out2, "text")) == "start"
+}
+
+test "declarative profile layering and reconcile_profile add, reconfigure, and dispose plugins" {
+  let base_layer = parse_profile_layer("base", "{\"plugins\":[{\"name\":\"alpha\",\"config\":{\"n\":1,\"tag\":\"base\"}},{\"name\":\"beta\",\"config\":{\"x\":10}}]}")?
+  let patch_layer = parse_profile_layer("project", "[{\"name\":\"alpha\",\"config\":{\"n\":2}},{\"name\":\"beta\",\"enabled\":false},{\"name\":\"gamma\",\"config\":{\"ok\":true}}]")?
+  let merged = merge_profile_layers([base_layer, patch_layer])
+  expect(merged.len()) == 3
+  expect(get_int(merged[0].config, "n", 0)) == 2
+  expect(get_str(merged[0].config, "tag")) == "base"
+  expect(merged[1].enabled) == false
+  expect(merged[2].name) == "gamma"
+
+  let rt = new_ambient()
+  var ps = new_profile_state()
+  var factories: Map[Str, PluginFactory] = {}
+  factories.put("alpha", PluginFactory{
+    name: "alpha",
+    build: fn(cfg: json.Value) -> PluginSpec {
+      PluginSpec{
+        name: "alpha",
+        config: cfg,
+        apply: fn(ctx: Context) -> () ! Str uses sync {
+          let _ = ctx.provide("alpha_n", jint(get_int(ctx.config, "n", 0)))
+          Ok(())
+        },
+      }
+    },
+  })
+  factories.put("gamma", PluginFactory{
+    name: "gamma",
+    build: fn(cfg: json.Value) -> PluginSpec {
+      PluginSpec{
+        name: "gamma",
+        config: cfg,
+        apply: fn(ctx: Context) -> () ! Str uses sync {
+          let _ = ctx.provide("gamma_ready", jbool(true))
+          Ok(())
+        },
+      }
+    },
+  })
+
+  // First reconcile mounts alpha (n=2) and gamma; beta is disabled.
+  let rep1 = reconcile_profile(rt, ps, factories, merged)?
+  expect(rep1.mounted) == ["alpha", "gamma"]
+  expect(rt.get_service("alpha_n")) == Some(jint(2))
+  expect(rt.get_service("gamma_ready")) == Some(jbool(true))
+
+  // Second reconcile updates alpha (n=9) and removes gamma!
+  let next_rows = [PluginRow{name: "alpha", enabled: true, config: jobj([("n", jint(9)), ("tag", jstr("base"))])}]
+  let rep2 = reconcile_profile(rt, ps, factories, next_rows)?
+  expect(rep2.reconfigured) == ["alpha"]
+  expect(rep2.disposed) == ["gamma"]
+  expect(rt.get_service("alpha_n")) == Some(jint(9))
+  expect(rt.get_service("gamma_ready").is_none()) == true
+}
+
+test "concurrent emit, call_service, and set_label stay deadlock-free and consistent" {
+  let rt = new_ambient({"mode": "edit"})
+  let hits = Atomic.new(0)
+  let _ = rt.mount(PluginSpec{
+    name: "counter",
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.on("tick", fn(_v: json.Value) {
+        let _ = hits.add(1)
+      })
+      let _ = ctx.provide_fn("echo", fn(v: json.Value) -> json.Value ! Str uses sync {
+        Ok(v)
+      })
+      Ok(())
+    },
+  })?
+
+  scope sc {
+    sc.spawn(fn() {
+      for i in 0..40 {
+        rt.emit("tick", jint(i))
+      }
+    })
+    sc.spawn(fn() {
+      for i in 0..40 {
+        let _ = rt.call_service("echo", jint(i)).ignore_err("concurrent echo")
+      }
+    })
+    sc.spawn(fn() {
+      for i in 0..20 {
+        rt.set_label("mode", if i % 2 == 0 { "plan" } else { "edit" })
+      }
+    })
+  }
+  expect(hits.get()) == 40
+  rt.shutdown()
+}

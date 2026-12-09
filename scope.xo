@@ -1,0 +1,125 @@
+// Temporal composability: revertible effects and LIFO effect scopes.
+//
+// Every runtime transformation (registering a service, attaching an event
+// listener, adding an interceptor, or acquiring a resource) carries an explicit
+// inverse closure tracked inside its owning `EffectScope`. Disposing a scope
+// unwinds all inverses in strict LIFO order and is guaranteed idempotent.
+
+/// A single runtime-tracked revertible effect with an explicit inverse.
+pub struct RevertibleEffect {
+  pub id: Int
+  pub label: Str
+  pub undo: fn() uses sync
+}
+
+struct ScopeInner {
+  effects: List[RevertibleEffect]
+  disposed: Bool
+}
+
+/// Thread-safe, idempotent LIFO container of revertible effects.
+pub struct EffectScope {
+  pub id: Int
+  pub name: Str
+  inner: Mutex[ScopeInner]
+  next_eff: Atomic[Int]
+}
+
+/// Create a fresh `EffectScope`.
+pub fn new_effect_scope(id: Int, name: Str) -> EffectScope {
+  EffectScope{
+    id: id,
+    name: name,
+    inner: Mutex.new(ScopeInner{effects: [], disposed: false}),
+    next_eff: Atomic.new(0),
+  }
+}
+
+/// Register a revertible effect on this scope. If the scope has already been
+/// disposed, `undo` is invoked immediately outside the lock and `0` is returned.
+pub fn (sc: EffectScope) add(label: Str, undo: fn() uses sync) -> Int uses sync {
+  let eid = sc.next_eff.add(1)
+  let already_disposed = sc.inner.with(fn(var st: ScopeInner) -> Bool {
+    if st.disposed {
+      return true
+    }
+    st.effects.push(RevertibleEffect{id: eid, label: label, undo: undo})
+    false
+  })
+  if already_disposed {
+    undo()
+    return 0
+  }
+  eid
+}
+
+/// Revert and remove one specific effect by ID before the whole scope disposes.
+/// Returns `true` if the effect existed and its inverse was executed.
+pub fn (sc: EffectScope) revert(effect_id: Int) -> Bool uses sync {
+  let found = sc.inner.with(fn(var st: ScopeInner) -> RevertibleEffect? {
+    var keep: List[RevertibleEffect] = []
+    var hit: RevertibleEffect? = None
+    for eff in st.effects {
+      if eff.id == effect_id && hit.is_none() {
+        hit = Some(eff)
+      } else {
+        keep.push(eff)
+      }
+    }
+    st.effects = keep
+    hit
+  })
+  match found {
+    Some(eff) => {
+      eff.undo()
+      true
+    }
+    None => false
+  }
+}
+
+/// Unwind every registered effect in strict LIFO order (outside the lock) and
+/// mark the scope disposed. Calling `dispose()` more than once is a no-op.
+pub fn (sc: EffectScope) dispose() -> Int uses sync {
+  let to_run = sc.inner.with(fn(var st: ScopeInner) -> List[RevertibleEffect] {
+    if st.disposed {
+      return []
+    }
+    st.disposed = true
+    let out = st.effects
+    st.effects = []
+    out
+  })
+  var i = to_run.len() - 1
+  while i >= 0 {
+    to_run[i].undo()
+    i = i - 1
+  }
+  to_run.len()
+}
+
+/// Unwind all currently registered effects in LIFO order WITHOUT marking the
+/// scope permanently disposed (used for reactive deactivation / transactional rollback).
+pub fn (sc: EffectScope) unwind_effects() -> Int uses sync {
+  let to_run = sc.inner.with(fn(var st: ScopeInner) -> List[RevertibleEffect] {
+    let out = st.effects
+    st.effects = []
+    out
+  })
+  var i = to_run.len() - 1
+  while i >= 0 {
+    to_run[i].undo()
+    i = i - 1
+  }
+  to_run.len()
+}
+
+/// Number of currently live revertible effects tracked by this scope.
+pub fn (sc: EffectScope) len() -> Int uses sync {
+  sc.inner.with(fn(st: ScopeInner) -> Int { st.effects.len() })
+}
+
+/// Return true if this scope has been permanently disposed.
+pub fn (sc: EffectScope) is_disposed() -> Bool uses sync {
+  sc.inner.with(fn(st: ScopeInner) -> Bool { st.disposed })
+}

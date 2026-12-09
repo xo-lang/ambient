@@ -1,0 +1,774 @@
+// Unified Context Paradigm: spatiotemporal runtime combining revertible effects
+// (temporal composability), reactive coeffects (spatial composability),
+// service shadowing stacks, event bus, prioritized middleware pipelines, and
+// transactional hot-reconfiguration.
+use std/json
+
+struct ServiceValueEntry {
+  id: Int
+  owner_plugin: Int
+  name: Str
+  priority: Int
+  value: json.Value
+}
+
+struct ServiceFnEntry {
+  id: Int
+  owner_plugin: Int
+  name: Str
+  priority: Int
+  handler: fn(json.Value) -> json.Value ! Str uses sync
+}
+
+struct EventEntry {
+  id: Int
+  owner_plugin: Int
+  event: Str
+  handler: fn(json.Value) uses sync
+}
+
+struct InterceptorEntry {
+  id: Int
+  owner_plugin: Int
+  hook: Str
+  priority: Int
+  mw: fn(json.Value) -> json.Value ! Str uses sync
+}
+
+struct PluginNode {
+  id: Int
+  parent_id: Int
+  spec: PluginSpec
+  state: PluginState
+  scope: EffectScope
+  last_error: Str
+  config_rev: Int
+}
+
+struct RuntimeInner {
+  plugins: Map[Int, PluginNode]
+  plugin_order: List[Int]
+  service_values: List[ServiceValueEntry]
+  service_fns: List[ServiceFnEntry]
+  listeners: List[EventEntry]
+  interceptors: List[InterceptorEntry]
+  labels: Map[Str, Str]
+}
+
+/// Root spatiotemporal runtime engine managing plugins, services, labels,
+/// events, pipelines, and reactive coeffect reconciliation.
+pub struct Ambient {
+  inner: Mutex[RuntimeInner]
+  reconcile_lock: Mutex[Int]
+  root_scope: EffectScope
+  next_id: Atomic[Int]
+}
+
+/// Scoped handle passed to every plugin's `apply(ctx)` function.
+/// All effects registered through `ctx` belong to the owning plugin's
+/// `EffectScope` and automatically unwind in LIFO order when the plugin
+/// deactivates, fails, or disposes.
+pub struct Context {
+  pub rt: Ambient
+  pub plugin_id: Int
+  pub scope: EffectScope
+  pub config: json.Value
+}
+
+/// Create a fresh Ambient runtime with optional initial ambient labels.
+pub fn new_ambient(initial_labels: Map[Str, Str] = {}) -> Ambient {
+  var labels_copy: Map[Str, Str] = {}
+  for (k, v) in initial_labels {
+    labels_copy.put(k, v)
+  }
+  Ambient{
+    inner: Mutex.new(RuntimeInner{
+      plugins: {},
+      plugin_order: [],
+      service_values: [],
+      service_fns: [],
+      listeners: [],
+      interceptors: [],
+      labels: labels_copy,
+    }),
+    reconcile_lock: Mutex.new(0),
+    root_scope: new_effect_scope(0, "root"),
+    next_id: Atomic.new(0),
+  }
+}
+
+/// Obtain the root `Context` bound to `rt`'s root scope.
+pub fn (rt: Ambient) root() -> Context {
+  Context{
+    rt: rt,
+    plugin_id: 0,
+    scope: rt.root_scope,
+    config: jobj([]),
+  }
+}
+
+fn active_service_counts_locked(st: RuntimeInner) -> Map[Str, Int] {
+  var counts: Map[Str, Int] = {}
+  for sv in st.service_values {
+    counts.put(sv.name, (counts.get(sv.name) ?? 0) + 1)
+  }
+  for sf in st.service_fns {
+    counts.put(sf.name, (counts.get(sf.name) ?? 0) + 1)
+  }
+  counts
+}
+
+fn services_owned_by_locked(st: RuntimeInner, pid: Int) -> List[Str] {
+  var seen: Map[Str, Bool] = {}
+  var out: List[Str] = []
+  for sv in st.service_values {
+    if sv.owner_plugin == pid && !(seen.get(sv.name) ?? false) {
+      seen.put(sv.name, true)
+      out.push(sv.name)
+    }
+  }
+  for sf in st.service_fns {
+    if sf.owner_plugin == pid && !(seen.get(sf.name) ?? false) {
+      seen.put(sf.name, true)
+      out.push(sf.name)
+    }
+  }
+  out
+}
+
+fn is_plugin_active_locked(st: RuntimeInner, pid: Int) -> Bool {
+  if pid == 0 {
+    return true
+  }
+  match st.plugins.get(pid) {
+    Some(n) => is_state_active(n.state)
+    None => false
+  }
+}
+
+/// Mount a root-level plugin into the runtime. If its coeffects are satisfied,
+/// it activates immediately; otherwise it stays `Pending` and activates
+/// automatically once its required services and ambient labels hold.
+/// Returns the assigned plugin ID, or `Err` if immediate activation failed
+/// (with all partial effects already transactionally rolled back).
+pub fn (rt: Ambient) mount(spec: PluginSpec) -> Int ! Str uses sync {
+  rt.mount_under(0, spec)
+}
+
+fn (rt: Ambient) mount_under(parent_id: Int, spec: PluginSpec) -> Int ! Str uses sync {
+  let pid = rt.next_id.add(1)
+  let sc = new_effect_scope(pid, spec.name)
+  let node = PluginNode{
+    id: pid,
+    parent_id: parent_id,
+    spec: spec,
+    state: PluginState.Pending,
+    scope: sc,
+    last_error: "",
+    config_rev: 1,
+  }
+  let _ = rt.inner.with(fn(var st: RuntimeInner) -> Int {
+    st.plugins.put(pid, node)
+    st.plugin_order.push(pid)
+    0
+  })
+  // If mounted inside a parent plugin, register a revertible effect on the parent
+  // so disposing/deactivating the parent automatically disposes this child LIFO!
+  if parent_id > 0 {
+    let parent_sc = rt.inner.with(fn(st: RuntimeInner) -> EffectScope? {
+      match st.plugins.get(parent_id) {
+        Some(pn) => Some(pn.scope)
+        None => None
+      }
+    })
+    match parent_sc {
+      Some(psc) => {
+        let _ = psc.add("child_plugin:${spec.name}#${pid}", fn() {
+          rt.dispose_plugin_internal(pid, false)
+        })
+      }
+      None => {}
+    }
+  }
+  rt.reconcile_coeffects()
+  let maybe_err = rt.inner.with(fn(st: RuntimeInner) -> Str {
+    match st.plugins.get(pid) {
+      Some(n) => if is_state_failed(n.state) { n.last_error } else { "" }
+      None => ""
+    }
+  })
+  if maybe_err != "" {
+    return Err(maybe_err)
+  }
+  Ok(pid)
+}
+
+/// Permanently dispose a mounted plugin, unwinding all of its effects in LIFO
+/// order and reactively deactivating any dependent plugins whose required
+/// services are no longer provided.
+pub fn (rt: Ambient) dispose_plugin(pid: Int) uses sync {
+  rt.dispose_plugin_internal(pid, true)
+}
+
+fn (rt: Ambient) dispose_plugin_internal(pid: Int, reconcile: Bool) uses sync {
+  let sc_opt = rt.inner.with(fn(var st: RuntimeInner) -> EffectScope? {
+    match st.plugins.get(pid) {
+      Some(n0) => {
+        if is_state_disposed(n0.state) {
+          return None
+        }
+        var n = n0
+        n.state = PluginState.Disposed
+        st.plugins.put(pid, n)
+        Some(n.scope)
+      }
+      None => None
+    }
+  })
+  match sc_opt {
+    Some(sc) => {
+      let _ = sc.dispose()
+      if reconcile {
+        rt.reconcile_coeffects()
+      }
+    }
+    None => {}
+  }
+}
+
+/// Dispose the entire runtime (all mounted plugins in reverse mount order, then root scope).
+pub fn (rt: Ambient) shutdown() uses sync {
+  let ids = rt.inner.with(fn(st: RuntimeInner) -> List[Int] { st.plugin_order })
+  var i = ids.len() - 1
+  while i >= 0 {
+    rt.dispose_plugin_internal(ids[i], false)
+    i = i - 1
+  }
+  let _ = rt.root_scope.dispose()
+}
+
+/// Transactionally hot-reconfigure a plugin with `new_config`.
+/// Unwinds the plugin's old effects LIFO, mounts with `new_config`, and cascades
+/// reactive coeffects. If `apply` fails with `new_config`, automatically rolls
+/// back to the previous config and restores dependent plugins!
+pub fn (rt: Ambient) reconfigure(pid: Int, new_config: json.Value) -> () ! Str uses sync {
+  let prev_opt = rt.inner.with(fn(var st: RuntimeInner) -> (json.Value, PluginState, EffectScope)? {
+    match st.plugins.get(pid) {
+      Some(n0) => {
+        if is_state_disposed(n0.state) {
+          return None
+        }
+        let old_cfg = n0.spec.config
+        let old_st = n0.state
+        var n = n0
+        n.spec = PluginSpec{
+          name: n0.spec.name,
+          coeffects: n0.spec.coeffects,
+          config: new_config,
+          apply: n0.spec.apply,
+        }
+        n.state = PluginState.Pending
+        n.last_error = ""
+        n.config_rev = n0.config_rev + 1
+        st.plugins.put(pid, n)
+        Some((old_cfg, old_st, n.scope))
+      }
+      None => None
+    }
+  })
+  let (old_cfg, old_st, sc) = match prev_opt {
+    Some(t) => t
+    None => return Err("plugin not found or disposed: ${pid}")
+  }
+  let _ = sc.unwind_effects()
+  rt.reconcile_coeffects()
+
+  // Atomically check if reconfigure failed and stage rollback in a single lock acquisition.
+  let fail_msg = rt.inner.with(fn(var st: RuntimeInner) -> Str {
+    match st.plugins.get(pid) {
+      Some(n0) => {
+        if !is_state_failed(n0.state) {
+          return ""
+        }
+        let err_msg = n0.last_error
+        var n = n0
+        n.spec = PluginSpec{
+          name: n0.spec.name,
+          coeffects: n0.spec.coeffects,
+          config: old_cfg,
+          apply: n0.spec.apply,
+        }
+        n.state = match old_st {
+          PluginState.Active => PluginState.Pending
+          PluginState.Pending => PluginState.Pending
+          PluginState.Failed => PluginState.Failed
+          PluginState.Disposed => PluginState.Disposed
+        }
+        n.last_error = ""
+        st.plugins.put(pid, n)
+        err_msg
+      }
+      None => "plugin disappeared"
+    }
+  })
+  if fail_msg != "" {
+    let _ = sc.unwind_effects()
+    rt.reconcile_coeffects()
+    return Err("reconfigure rolled back: ${fail_msg}")
+  }
+  Ok(())
+}
+
+/// Set an ambient spatial label (e.g. `mode = "plan"` or `read_only = "true"`)
+/// and reactively reconcile all mounted plugins.
+pub fn (rt: Ambient) set_label(key: Str, value: Str) uses sync {
+  let changed = rt.inner.with(fn(var st: RuntimeInner) -> Bool {
+    let prev = st.labels.get(key)
+    match prev {
+      Some(old) => if old == value { return false }
+      None => {}
+    }
+    st.labels.put(key, value)
+    true
+  })
+  if changed {
+    rt.reconcile_coeffects()
+  }
+}
+
+/// Remove an ambient spatial label and reactively reconcile all mounted plugins.
+pub fn (rt: Ambient) delete_label(key: Str) uses sync {
+  let existed = rt.inner.with(fn(var st: RuntimeInner) -> Bool {
+    if !st.labels.contains(key) {
+      return false
+    }
+    let _ = st.labels.remove(key)
+    true
+  })
+  if existed {
+    rt.reconcile_coeffects()
+  }
+}
+
+/// Read the current value of an ambient label, if set.
+pub fn (rt: Ambient) get_label(key: Str) -> Str? uses sync {
+  rt.inner.with(fn(st: RuntimeInner) -> Str? { st.labels.get(key) })
+}
+
+/// Reconcile spatial coeffects to a fixed point:
+/// 1. Any `Active` plugin whose coeffects or parent stopped holding is deactivated
+///    and its effects are unwound LIFO.
+/// 2. Any `Pending` plugin whose coeffects and parent now hold is activated
+///    transactionally (rolling back all partial effects if `apply` returns `Err`).
+pub fn (rt: Ambient) reconcile_coeffects() uses sync {
+  var iter = 0
+  while iter < 64 {
+    iter = iter + 1
+    // Step 1: find one active plugin that must deactivate (reverse order for clean LIFO cascade).
+    let to_deact = rt.inner.with(fn(var st: RuntimeInner) -> (Int, EffectScope)? {
+      let counts = active_service_counts_locked(st)
+      var idx = st.plugin_order.len() - 1
+      while idx >= 0 {
+        let pid = st.plugin_order[idx]
+        match st.plugins.get(pid) {
+          Some(n0) => {
+            if is_state_active(n0.state) {
+              let parent_ok = is_plugin_active_locked(st, n0.parent_id)
+              let ev = eval_coeffects(n0.spec.coeffects, counts, st.labels)
+              if !parent_ok || !ev.satisfied {
+                var n = n0
+                n.state = PluginState.Pending
+                st.plugins.put(pid, n)
+                return Some((pid, n.scope))
+              }
+            }
+          }
+          None => {}
+        }
+        idx = idx - 1
+      }
+      None
+    })
+    match to_deact {
+      Some((_, sc)) => {
+        let _ = sc.unwind_effects()
+        continue
+      }
+      None => {}
+    }
+
+    // Step 2: find one pending plugin whose coeffects are now satisfied.
+    let to_act = rt.inner.with(fn(var st: RuntimeInner) -> (Int, PluginSpec, EffectScope)? {
+      let counts = active_service_counts_locked(st)
+      for pid in st.plugin_order {
+        match st.plugins.get(pid) {
+          Some(n0) => {
+            if is_state_pending(n0.state) && is_plugin_active_locked(st, n0.parent_id) {
+              let ev = eval_coeffects(n0.spec.coeffects, counts, st.labels)
+              if ev.satisfied {
+                var n = n0
+                n.state = PluginState.Active
+                n.last_error = ""
+                st.plugins.put(pid, n)
+                return Some((pid, n.spec, n.scope))
+              }
+            }
+          }
+          None => {}
+        }
+      }
+      None
+    })
+    match to_act {
+      Some((pid, spec, sc)) => {
+        let ctx = Context{
+          rt: rt,
+          plugin_id: pid,
+          scope: sc,
+          config: spec.config,
+        }
+        match (spec.apply)(ctx) {
+          Ok(_) => {}
+          Err(msg) => {
+            // Transactional rollback: unwind any effects registered before the error!
+            let _ = sc.unwind_effects()
+            let _ = rt.inner.with(fn(var st: RuntimeInner) -> Int {
+              match st.plugins.get(pid) {
+                Some(n0) => {
+                  var n = n0
+                  n.state = PluginState.Failed
+                  n.last_error = msg
+                  st.plugins.put(pid, n)
+                }
+                None => {}
+              }
+              0
+            })
+          }
+        }
+        continue
+      }
+      None => break
+    }
+  }
+}
+
+/// Register a custom revertible effect on this context's scope.
+pub fn (ctx: Context) effect(label: Str, undo: fn() uses sync) -> Int uses sync {
+  ctx.scope.add(label, undo)
+}
+
+/// Mount a child plugin scoped to `ctx`'s lifetime.
+pub fn (ctx: Context) fork(spec: PluginSpec) -> Int ! Str uses sync {
+  ctx.rt.mount_under(ctx.plugin_id, spec)
+}
+
+/// Set an ambient label scoped to `ctx`'s lifetime (automatically restored on unload).
+pub fn (ctx: Context) set_label(key: Str, value: Str) -> Int uses sync {
+  let prev = ctx.rt.inner.with(fn(var st: RuntimeInner) -> Str? {
+    let old = st.labels.get(key)
+    st.labels.put(key, value)
+    old
+  })
+  let eid = ctx.scope.add("label:${key}", fn() {
+    let _ = ctx.rt.inner.with(fn(var st: RuntimeInner) -> Int {
+      // xo:allow XO0804 scoped label undo intentionally restores the pre-override value captured at registration time
+      match prev {
+        Some(old_v) => st.labels.put(key, old_v)
+        None => { let _ = st.labels.remove(key) }
+      }
+      0
+    })
+  })
+  ctx.rt.reconcile_coeffects()
+  eid
+}
+
+/// Provide a named value service (higher `priority` or later mount shadows earlier
+/// providers). Automatically reverts when `ctx`'s scope unwinds.
+pub fn (ctx: Context) provide(name: Str, value: json.Value, priority: Int = 0) -> Int uses sync {
+  let sid = ctx.rt.next_id.add(1)
+  let entry = ServiceValueEntry{
+    id: sid,
+    owner_plugin: ctx.plugin_id,
+    name: name,
+    priority: priority,
+    value: value,
+  }
+  let _ = ctx.rt.inner.with(fn(var st: RuntimeInner) -> Int {
+    st.service_values.push(entry)
+    0
+  })
+  let eid = ctx.scope.add("service:${name}#${sid}", fn() {
+    let _ = ctx.rt.inner.with(fn(var st: RuntimeInner) -> Int {
+      var keep: List[ServiceValueEntry] = []
+      for sv in st.service_values {
+        if sv.id != sid {
+          keep.push(sv)
+        }
+      }
+      st.service_values = keep
+      0
+    })
+  })
+  ctx.rt.reconcile_coeffects()
+  eid
+}
+
+/// Provide a named callable service (e.g. a tool, compactor, or storage backend).
+/// Higher `priority` (or later mount at equal priority) shadows previous providers;
+/// disposing this scope automatically restores the previous provider on the stack!
+pub fn (ctx: Context) provide_fn(
+  name: Str,
+  handler: fn(json.Value) -> json.Value ! Str uses sync,
+  priority: Int = 0,
+) -> Int uses sync {
+  let sid = ctx.rt.next_id.add(1)
+  let entry = ServiceFnEntry{
+    id: sid,
+    owner_plugin: ctx.plugin_id,
+    name: name,
+    priority: priority,
+    handler: handler,
+  }
+  let _ = ctx.rt.inner.with(fn(var st: RuntimeInner) -> Int {
+    st.service_fns.push(entry)
+    0
+  })
+  let eid = ctx.scope.add("service_fn:${name}#${sid}", fn() {
+    let _ = ctx.rt.inner.with(fn(var st: RuntimeInner) -> Int {
+      var keep: List[ServiceFnEntry] = []
+      for sf in st.service_fns {
+        if sf.id != sid {
+          keep.push(sf)
+        }
+      }
+      st.service_fns = keep
+      0
+    })
+  })
+  ctx.rt.reconcile_coeffects()
+  eid
+}
+
+/// Look up the highest-priority (most recent on tie) active value service by name.
+pub fn (rt: Ambient) get_service(name: Str) -> json.Value? uses sync {
+  rt.inner.with(fn(st: RuntimeInner) -> json.Value? {
+    var best: ServiceValueEntry? = None
+    for sv in st.service_values {
+      if sv.name != name {
+        continue
+      }
+      best = match best {
+        None => Some(sv)
+        Some(cur) => if sv.priority >= cur.priority { Some(sv) } else { Some(cur) }
+      }
+    }
+    match best {
+      Some(sv) => Some(sv.value)
+      None => None
+    }
+  })
+}
+
+pub fn (ctx: Context) get_service(name: Str) -> json.Value? uses sync {
+  ctx.rt.get_service(name)
+}
+
+/// Invoke the highest-priority active callable service by name (outside the runtime lock).
+pub fn (rt: Ambient) call_service(name: Str, input: json.Value) -> json.Value ! Str uses sync {
+  let h_opt = rt.inner.with(fn(st: RuntimeInner) -> (fn(json.Value) -> json.Value ! Str uses sync)? {
+    var best: ServiceFnEntry? = None
+    for sf in st.service_fns {
+      if sf.name != name {
+        continue
+      }
+      best = match best {
+        None => Some(sf)
+        Some(cur) => if sf.priority >= cur.priority { Some(sf) } else { Some(cur) }
+      }
+    }
+    match best {
+      Some(sf) => Some(sf.handler)
+      None => None
+    }
+  })
+  match h_opt {
+    Some(h) => h(input)
+    None => Err("service not available: ${name}")
+  }
+}
+
+pub fn (ctx: Context) call_service(name: Str, input: json.Value) -> json.Value ! Str uses sync {
+  ctx.rt.call_service(name, input)
+}
+
+/// Subscribe to a named runtime event. Automatically unsubscribes on scope unwind.
+pub fn (ctx: Context) on(event: Str, handler: fn(json.Value) uses sync) -> Int uses sync {
+  let lid = ctx.rt.next_id.add(1)
+  let entry = EventEntry{
+    id: lid,
+    owner_plugin: ctx.plugin_id,
+    event: event,
+    handler: handler,
+  }
+  let _ = ctx.rt.inner.with(fn(var st: RuntimeInner) -> Int {
+    st.listeners.push(entry)
+    0
+  })
+  ctx.scope.add("event:${event}#${lid}", fn() {
+    let _ = ctx.rt.inner.with(fn(var st: RuntimeInner) -> Int {
+      var keep: List[EventEntry] = []
+      for ev in st.listeners {
+        if ev.id != lid {
+          keep.push(ev)
+        }
+      }
+      st.listeners = keep
+      0
+    })
+  })
+}
+
+/// Emit an event to all currently subscribed listeners (snapshotted outside lock).
+pub fn (rt: Ambient) emit(event: Str, payload: json.Value) uses sync {
+  let handlers = rt.inner.with(fn(st: RuntimeInner) -> List[fn(json.Value) uses sync] {
+    var out: List[fn(json.Value) uses sync] = []
+    for ev in st.listeners {
+      if ev.event == event {
+        out.push(ev.handler)
+      }
+    }
+    out
+  })
+  for h in handlers {
+    h(payload)
+  }
+}
+
+pub fn (ctx: Context) emit(event: Str, payload: json.Value) uses sync {
+  ctx.rt.emit(event, payload)
+}
+
+/// Register a prioritized middleware interceptor on a named hook pipeline
+/// (ascending `priority`; ties break by mount order). Reverts automatically on unload.
+pub fn (ctx: Context) intercept(
+  hook: Str,
+  priority: Int,
+  mw: fn(json.Value) -> json.Value ! Str uses sync,
+) -> Int uses sync {
+  let iid = ctx.rt.next_id.add(1)
+  let entry = InterceptorEntry{
+    id: iid,
+    owner_plugin: ctx.plugin_id,
+    hook: hook,
+    priority: priority,
+    mw: mw,
+  }
+  let _ = ctx.rt.inner.with(fn(var st: RuntimeInner) -> Int {
+    st.interceptors.push(entry)
+    0
+  })
+  ctx.scope.add("intercept:${hook}#${iid}", fn() {
+    let _ = ctx.rt.inner.with(fn(var st: RuntimeInner) -> Int {
+      var keep: List[InterceptorEntry] = []
+      for it in st.interceptors {
+        if it.id != iid {
+          keep.push(it)
+        }
+      }
+      st.interceptors = keep
+      0
+    })
+  })
+}
+
+/// Execute all active interceptors for `hook` in ascending priority order.
+pub fn (rt: Ambient) run_pipeline(hook: Str, initial: json.Value) -> json.Value ! Str uses sync {
+  let ordered = rt.inner.with(fn(st: RuntimeInner) -> List[InterceptorEntry] {
+    var items: List[InterceptorEntry] = []
+    for it in st.interceptors {
+      if it.hook == hook {
+        items.push(it)
+      }
+    }
+    // Stable insertion sort by (priority, id).
+    var i = 1
+    while i < items.len() {
+      let key = items[i]
+      var j = i - 1
+      while j >= 0 && (items[j].priority > key.priority || (items[j].priority == key.priority && items[j].id > key.id)) {
+        items[j + 1] = items[j]
+        j = j - 1
+      }
+      items[j + 1] = key
+      i = i + 1
+    }
+    items
+  })
+  var cur = initial
+  for it in ordered {
+    cur = (it.mw)(cur)?
+  }
+  Ok(cur)
+}
+
+pub fn (ctx: Context) run_pipeline(hook: Str, initial: json.Value) -> json.Value ! Str uses sync {
+  ctx.rt.run_pipeline(hook, initial)
+}
+
+/// Return all currently provided service names (value + callable, deduplicated).
+pub fn (rt: Ambient) active_services() -> List[Str] uses sync {
+  rt.inner.with(fn(st: RuntimeInner) -> List[Str] {
+    let counts = active_service_counts_locked(st)
+    var names: List[Str] = []
+    for (k, v) in counts {
+      if v > 0 {
+        names.push(k)
+      }
+    }
+    names
+  })
+}
+
+/// Introspect every mounted plugin's state, active effects, provided services,
+/// and exact missing coeffects (solving silent deactivation debugging).
+pub fn (rt: Ambient) status() -> List[PluginStatus] uses sync {
+  let snap = rt.inner.with(fn(st: RuntimeInner) -> (List[PluginNode], Map[Str, Int], Map[Str, Str], Map[Int, List[Str]]) {
+    let counts = active_service_counts_locked(st)
+    var nodes: List[PluginNode] = []
+    var owned: Map[Int, List[Str]] = {}
+    for pid in st.plugin_order {
+      match st.plugins.get(pid) {
+        Some(n) => {
+          nodes.push(n)
+          owned.put(pid, services_owned_by_locked(st, pid))
+        }
+        None => {}
+      }
+    }
+    var labels_copy: Map[Str, Str] = {}
+    for (k, v) in st.labels {
+      labels_copy.put(k, v)
+    }
+    (nodes, counts, labels_copy, owned)
+  })
+  let (nodes, counts, labels, owned) = snap
+  var out: List[PluginStatus] = []
+  for n in nodes {
+    let ev = eval_coeffects(n.spec.coeffects, counts, labels)
+    out.push(PluginStatus{
+      id: n.id,
+      parent_id: n.parent_id,
+      name: n.spec.name,
+      state: plugin_state_str(n.state),
+      active_effects: n.scope.len(),
+      provided_services: owned.get(n.id) ?? [],
+      missing_services: ev.missing_services,
+      mismatched_labels: ev.mismatched_labels,
+      last_error: n.last_error,
+      config_rev: n.config_rev,
+    })
+  }
+  out
+}

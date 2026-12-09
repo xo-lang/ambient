@@ -1,0 +1,181 @@
+// Core types for Ambient: a spatiotemporal composability & plugin runtime for Xo
+// built around revertible effects, reactive coeffects, and transactional scopes.
+use std/json
+
+/// Lifecycle state of a mounted plugin instance.
+pub enum PluginState {
+  Pending
+  Active
+  Failed
+  Disposed
+}
+
+/// Convert a `PluginState` into a stable lowercase string for logs and JSON status.
+pub fn plugin_state_str(s: PluginState) -> Str {
+  match s {
+    PluginState.Pending => "pending"
+    PluginState.Active => "active"
+    PluginState.Failed => "failed"
+    PluginState.Disposed => "disposed"
+  }
+}
+
+pub fn is_state_active(s: PluginState) -> Bool {
+  match s {
+    PluginState.Active => true
+    PluginState.Pending | PluginState.Failed | PluginState.Disposed => false
+  }
+}
+
+pub fn is_state_pending(s: PluginState) -> Bool {
+  match s {
+    PluginState.Pending => true
+    PluginState.Active | PluginState.Failed | PluginState.Disposed => false
+  }
+}
+
+pub fn is_state_failed(s: PluginState) -> Bool {
+  match s {
+    PluginState.Failed => true
+    PluginState.Pending | PluginState.Active | PluginState.Disposed => false
+  }
+}
+
+pub fn is_state_disposed(s: PluginState) -> Bool {
+  match s {
+    PluginState.Disposed => true
+    PluginState.Pending | PluginState.Active | PluginState.Failed => false
+  }
+}
+
+/// Spatial requirements (reactive coeffects) governing when a plugin activates.
+/// A plugin activates when every `required_services` entry is provided, every
+/// `labels` entry matches the runtime's ambient labels, and no `forbidden_labels`
+/// entry matches. Whenever any requirement stops holding, the plugin automatically
+/// deactivates and unwinds all of its revertible effects in LIFO order.
+pub struct CoeffectSpec {
+  pub required_services: List[Str] = []
+  pub optional_services: List[Str] = []
+  pub labels: Map[Str, Str] = {}
+  pub forbidden_labels: Map[Str, Str] = {}
+}
+
+/// Empty coeffect specification (always eligible to activate immediately).
+pub fn empty_coeffects() -> CoeffectSpec {
+  CoeffectSpec{}
+}
+
+/// Shorthand coeffect spec requiring a list of named services.
+pub fn require_services(services: List[Str]) -> CoeffectSpec {
+  CoeffectSpec{required_services: services}
+}
+
+/// Shorthand coeffect spec requiring specific ambient label key/value pairs.
+pub fn require_labels(labels: Map[Str, Str]) -> CoeffectSpec {
+  CoeffectSpec{labels: labels}
+}
+
+/// Result of evaluating a `CoeffectSpec` against the current ambient environment.
+pub struct CoeffectEval {
+  pub satisfied: Bool
+  pub missing_services: List[Str]
+  pub mismatched_labels: List[Str]
+}
+
+/// Evaluate whether `spec` is satisfied by the currently provided services and ambient labels.
+pub fn eval_coeffects(
+  spec: CoeffectSpec,
+  active_services: Map[Str, Int],
+  ambient_labels: Map[Str, Str],
+) -> CoeffectEval {
+  var missing: List[Str] = []
+  for svc in spec.required_services {
+    if (active_services.get(svc) ?? 0) <= 0 {
+      missing.push(svc)
+    }
+  }
+  var mismatched: List[Str] = []
+  for (k, want) in spec.labels {
+    let cur = ambient_labels.get(k) ?? ""
+    if cur != want {
+      mismatched.push("${k}=${want} (got '${cur}')")
+    }
+  }
+  for (k, forbid) in spec.forbidden_labels {
+    let cur = ambient_labels.get(k) ?? ""
+    if cur == forbid {
+      mismatched.push("${k}!=${forbid}")
+    }
+  }
+  CoeffectEval{
+    satisfied: missing.is_empty() && mismatched.is_empty(),
+    missing_services: missing,
+    mismatched_labels: mismatched,
+  }
+}
+
+/// Declarative definition of a mountable plugin.
+pub struct PluginSpec {
+  pub name: Str
+  pub coeffects: CoeffectSpec = CoeffectSpec{}
+  pub config: json.Value = json.Value.Object(fields: [])
+  pub apply: fn(Context) -> () ! Str uses sync
+}
+
+/// Introspectable runtime snapshot of one mounted plugin (including exact
+/// reasons when `state == "pending"` or `"failed"`).
+pub struct PluginStatus {
+  pub id: Int
+  pub parent_id: Int
+  pub name: Str
+  pub state: Str
+  pub active_effects: Int
+  pub provided_services: List[Str]
+  pub missing_services: List[Str]
+  pub mismatched_labels: List[Str]
+  pub last_error: Str
+  pub config_rev: Int
+} derive Json
+
+/// Compact JSON helpers so callers do not need boilerplate constructors.
+pub fn jstr(s: Str) -> json.Value {
+  json.Value.Str(s)
+}
+
+pub fn jint(n: Int) -> json.Value {
+  json.Value.Int(n)
+}
+
+pub fn jbool(b: Bool) -> json.Value {
+  json.Value.Bool(b)
+}
+
+pub fn jobj(fields: List[(Str, json.Value)]) -> json.Value {
+  json.Value.Object(fields: fields)
+}
+
+pub fn jlist(items: List[json.Value]) -> json.Value {
+  json.Value.List(items: items)
+}
+
+pub fn get_str(v: json.Value, key: Str) -> Str {
+  match v.get(key) {
+    Some(json.Value.Str(s)) => s
+    _ => ""
+  }
+}
+
+pub fn get_bool(v: json.Value, key: Str, fallback: Bool) -> Bool {
+  match v.get(key) {
+    Some(json.Value.Bool(b)) => b
+    _ => fallback
+  }
+}
+
+pub fn get_int(v: json.Value, key: Str, fallback: Int) -> Int {
+  match v.get(key) {
+    Some(json.Value.Int(n)) => n
+    Some(json.Value.Num(x)) => Int(x)
+    _ => fallback
+  }
+}
