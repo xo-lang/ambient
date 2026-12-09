@@ -27,6 +27,14 @@ pub struct ManifestService {
   pub priority: Int = 0
 }
 
+/// Static value service entry declared by an external plugin manifest (e.g.
+/// `tool_schema:<name>`, `ui:theme`, or `ui:panel:<name>`).
+pub struct ManifestValue {
+  pub name: Str
+  pub priority: Int = 0
+  pub value: json.Value = json.Value.Object(fields: [])
+}
+
 /// Interceptor hook entry declared by an external plugin manifest.
 pub struct ManifestHook {
   pub hook: Str
@@ -35,6 +43,7 @@ pub struct ManifestHook {
 
 /// Parsed response from a plugin's `ambient/manifest` RPC handshake.
 pub struct PluginManifest {
+  pub values: List[ManifestValue] = []
   pub services: List[ManifestService]
   pub hooks: List[ManifestHook]
   pub events: List[Str]
@@ -111,6 +120,22 @@ fn proc_rpc_exchange(
 
 /// Parse an `ambient/manifest` JSON result into a `PluginManifest`.
 pub fn parse_plugin_manifest(v: json.Value) -> PluginManifest {
+  var values: List[ManifestValue] = []
+  match v.get("values") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        let vn = get_str(it, "name")
+        if vn != "" {
+          values.push(ManifestValue{
+            name: vn,
+            priority: get_int(it, "priority", 0),
+            value: it.get("value") ?? jobj([]),
+          })
+        }
+      }
+    }
+    _ => {}
+  }
   var services: List[ManifestService] = []
   match v.get("services") {
     Some(json.Value.List(items)) => {
@@ -160,6 +185,7 @@ pub fn parse_plugin_manifest(v: json.Value) -> PluginManifest {
     _ => {}
   }
   PluginManifest{
+    values: values,
     services: services,
     hooks: hooks,
     events: events,
@@ -251,6 +277,9 @@ pub fn mount_stdio_bridge(
         }
       })
       let _ = ctx.provide("plugin_meta:${cfg.name}", manifest.meta)
+      for mv in manifest.values {
+        let _ = ctx.provide(mv.name, mv.value, mv.priority)
+      }
       for svc in manifest.services {
         let sname = svc.name
         let _ = ctx.provide_fn(sname, fn(inp: json.Value) -> json.Value ! Str uses sync {

@@ -22,7 +22,7 @@ pub struct ProfileLayer {
 /// Factory constructing a `PluginSpec` from its merged JSON configuration.
 pub struct PluginFactory {
   pub name: Str
-  pub build: fn(json.Value) -> PluginSpec
+  pub build: fn(json.Value) -> PluginSpec uses sync
 }
 
 /// Summary of actions taken by `reconcile_profile`.
