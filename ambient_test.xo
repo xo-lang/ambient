@@ -422,3 +422,35 @@ test "out-of-process stdio plugin shadows services, intercepts hooks, and revert
     expect(rt.call_service("tool:Greet", jobj([]))?) == jstr("builtin:ok")
   }
 }
+
+test "Context convenience methods, root(), helpers, and error paths" uses (clock, proc) {
+  let rt = new_ambient({"env": "test"})
+  let rctx = rt.root()
+  let seen = Atomic.new(0)
+  let _ = rctx.provide("cfg:val", jlist([jstr("a"), jint(1)]))
+  let _ = rctx.provide_fn("fn:echo", fn(v: json.Value) -> json.Value ! Str uses sync { Ok(v) })
+  let _ = rctx.on("ping", fn(_v: json.Value) { let _ = seen.add(1) })
+  let _ = rctx.intercept("pipe", 1, fn(v: json.Value) -> json.Value ! Str uses sync {
+    Ok(jstr(get_str(v, "x") + "!"))
+  })
+  expect(rctx.get_service("cfg:val").is_some()) == true
+  expect(rctx.call_service("fn:echo", jint(42))) == Ok(jint(42))
+  rctx.emit("ping", jobj([]))
+  expect(seen.get()) == 1
+  expect(rctx.run_pipeline("pipe", jobj([("x", jstr("hi"))]))) == Ok(jstr("hi!"))
+
+  // Helper coverage: empty_coeffects, plugin_state_str, get_str/get_int defaults, invalid profile JSON, missing stdio command
+  let ec = empty_coeffects()
+  expect(ec.required_services.is_empty()) == true
+  expect(plugin_state_str(PluginState.Pending)) == "pending"
+  expect(plugin_state_str(PluginState.Active)) == "active"
+  expect(plugin_state_str(PluginState.Failed)) == "failed"
+  expect(plugin_state_str(PluginState.Disposed)) == "disposed"
+  expect(get_str(jobj([("k", jint(7))]), "k")) == ""
+  expect(get_int(jobj([("k", jstr("nope"))]), "k", 9)) == 9
+  expect(parse_profile_layer("bad", "{oops").is_err()) == true
+  expect(parse_profile_layer("bad2", "42").is_err()) == true
+  expect(start_stdio_plugin(os.proc, os.clock, StdioPluginConfig{name: "empty", command: ""}).is_err()) == true
+  let pm = parse_plugin_manifest(jstr("not-obj"))
+  expect(pm.services.is_empty()) == true
+}
