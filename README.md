@@ -45,6 +45,11 @@ let db_id = rt.mount(ambient.PluginSpec{
 rt.dispose_plugin(db_id)
 ```
 
+## Documentation & Real-World Usage
+
+- [Writing Ambient Plugins](docs/writing-plugins.md) — in-process Xo plugins, spatial coeffects, transactional hot-swap, and out-of-process stdio JSON-RPC plugins ([example](examples/stdio-plugin/plugin.sh)).
+- [xo-lang/hxo](https://github.com/xo-lang/hxo) — full-featured Ambient-powered coding agent harness (CLI TUI, Web UI, MCP bridges, peer agent bus, declarative profiles).
+
 ## Verification
 
 ```sh
