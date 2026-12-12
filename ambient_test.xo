@@ -454,3 +454,41 @@ test "Context convenience methods, root(), helpers, and error paths" uses (clock
   let pm = parse_plugin_manifest(jstr("not-obj"))
   expect(pm.services.is_empty()) == true
 }
+
+test "examples/stdio-plugin example plugin completes the protocol" uses (clock, fs, proc) {
+  // Runs the documented example as shipped, so the guide, the example and the
+  // host cannot drift apart again. The test runs from the package directory.
+  let script = "examples/stdio-plugin/plugin.sh"
+  expect(os.fs.exists(script)?) == true
+  let rt = new_ambient()
+  let cfg = StdioPluginConfig{name: "echo", command: "./${script}"}
+  let (child, manifest, req_ch) = start_stdio_plugin(os.proc, os.clock, cfg)?
+  expect(manifest.services.len()) == 1
+  expect(manifest.services[0].name) == "example:ping"
+  expect(manifest.hooks.len()) == 1
+  expect(manifest.events) == ["example:tick"]
+  expect(get_str(manifest.meta, "version")) == "1"
+  scope sc {
+    sc.spawn(fn() {
+      run_stdio_plugin_actor(child, os.clock, req_ch, cfg.timeout_ms)
+    })
+    let handle = mount_stdio_bridge(rt, cfg, manifest, req_ch)?
+    let out = rt.call_service("example:ping", jobj([("text", jstr("hi"))]))?
+    expect(get_bool(out, "ok", false)) == true
+    expect(get_str(out, "plugin")) == "example-echo"
+    let piped = rt.run_pipeline("example:stamp", jobj([("text", jstr("raw"))]))?
+    expect(get_str(piped, "stamped")) == "example-echo"
+    // An event is a notification: the plugin must not answer it, so the next
+    // call still gets its own reply.
+    rt.emit("example:tick", jobj([]))
+    let again = rt.call_service("example:ping", jobj([]))?
+    expect(get_str(again, "plugin")) == "example-echo"
+    // An unknown method gets a JSON-RPC error, surfaced as Err.
+    let rch: Chan[Result[json.Value, Str]] = Chan.new(1)
+    let _ = req_ch.send(ProcReq.Call(method: "ambient/bogus", params: jobj([]), reply: rch))
+    let bad = rch.recv() ?? Err("actor closed")
+    expect(bad.is_err()) == true
+    rt.dispose_plugin(handle.plugin_id)
+    expect(rt.call_service("example:ping", jobj([])).is_err()) == true
+  }
+}
