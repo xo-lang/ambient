@@ -50,11 +50,29 @@ pub struct PluginManifest {
   pub meta: json.Value
 }
 
+/// Everything the stdio actor reacts to, on one channel: host calls from the
+/// bridge, and (internal) lines read from the plugin, answers to the plugin's
+/// own requests, the host handler, and timeout ticks from the actor's tasks.
 enum ProcReq {
   Call(method: Str, params: json.Value, reply: Chan[Result[json.Value, Str]])
   Notify(method: Str, params: json.Value)
   Shutdown
+  Line(text: Str)
+  Eof(reason: Str)
+  Answer(id: json.Value, result: Result[json.Value, Str])
+  Host(handler: fn(Str, json.Value) -> json.Value ! Str uses sync)
+  Tick
 }
+
+/// A host request written to the plugin and not yet answered.
+struct PendingCall {
+  method: Str
+  reply: Chan[Result[json.Value, Str]]
+  deadline_ms: Int
+}
+
+/// How often the actor checks pending calls against their deadline.
+const STDIO_TICK = 100ms
 
 /// Live handle to a mounted out-of-process stdio plugin.
 pub struct StdioPluginHandle {
@@ -193,33 +211,192 @@ pub fn parse_plugin_manifest(v: json.Value) -> PluginManifest {
   }
 }
 
+fn proc_rpc_result_line(id: json.Value, result: Result[json.Value, Str]) -> Str {
+  let body = match result {
+    Ok(v) => ("result", v)
+    Err(e) => ("error", jobj([("code", jint(-32000)), ("message", jstr(e))]))
+  }
+  jobj([("jsonrpc", jstr("2.0")), ("id", id), body]).encode() + "\n"
+}
+
+/// Reads the plugin's stdout a line at a time onto the actor's channel until
+/// the plugin exits (or is killed at shutdown).
+fn stdio_reader_task(child: Child, req_ch: Chan[ProcReq]) uses proc {
+  while true {
+    match child.read_line() {
+      Ok(Some(s)) => {
+        let t = s.trim()
+        if t != "" {
+          req_ch.send(ProcReq.Line(text: t))
+        }
+      }
+      Ok(None) => {
+        req_ch.send(ProcReq.Eof(reason: "stdio plugin exited"))
+        return
+      }
+      Err(e) => {
+        req_ch.send(ProcReq.Eof(reason: "stdio plugin read: ${e}"))
+        return
+      }
+    }
+  }
+}
+
+/// Wakes the actor every STDIO_TICK so it can time out pending calls.
+fn stdio_ticker_task(clock: Clock, req_ch: Chan[ProcReq], stop: Atomic[Bool]) uses clock {
+  while !stop.get() {
+    clock.sleep(STDIO_TICK)
+    if !stop.get() {
+      req_ch.send(ProcReq.Tick)
+    }
+  }
+}
+
 /// Drive a spawned stdio plugin's actor loop until `Shutdown` is received (usually
 /// run inside a `scope` task). Ensures the child process is killed and reaped on exit.
+///
+/// The actor is one event loop over `req_ch`: host calls are written with a
+/// fresh id and kept pending until the plugin's reply with that id arrives, so
+/// several calls can be in flight at once. Requests the plugin sends to the host
+/// (`ambient/call_service`, `ambient/get_service`, `ambient/emit`) run on their
+/// own tasks, so a plugin may call back into the host, even into its own
+/// services, while a host call to it is still pending.
 pub fn run_stdio_plugin_actor(
   child: Child,
   clock: Clock,
   req_ch: Chan[ProcReq],
   timeout_ms: Int,
 ) uses (clock, proc) {
-  var rpc_id = 10
-  defer {
+  let dur_ms = if timeout_ms > 0 { timeout_ms } else { 20000 }
+  let stop = Atomic.new(false)
+  let live = Atomic.new(0)
+  child.set_read_deadline(clock, None)
+  scope tasks {
+    let _ = live.add(2)
+    tasks.spawn(fn() {
+      defer { let _ = live.add(-1) }
+      stdio_reader_task(child, req_ch)
+    })
+    tasks.spawn(fn() {
+      defer { let _ = live.add(-1) }
+      stdio_ticker_task(clock, req_ch, stop)
+    })
+
+    var host: (fn(Str, json.Value) -> json.Value ! Str uses sync)? = None
+    var pending: Map[Int, PendingCall] = {}
+    var rpc_id = 10
+    var dead = ""
+    var running = true
+    while running {
+      match req_ch.recv() {
+        Some(ProcReq.Call(method: method, params: params, reply: reply_ch)) => {
+          if dead != "" {
+            reply_ch.send(Err("${dead} (${method})"))
+            continue
+          }
+          rpc_id = rpc_id + 1
+          match child.write(proc_rpc_req_line(rpc_id, method, params).bytes()) {
+            Ok(_) => pending.put(rpc_id, PendingCall{
+              method: method,
+              reply: reply_ch,
+              deadline_ms: clock.now().unix_millis() + dur_ms,
+            })
+            Err(e) => reply_ch.send(Err("stdio plugin write (${method}): ${e}"))
+          }
+        }
+        Some(ProcReq.Notify(method: method, params: params)) => {
+          if dead == "" {
+            let _ = child.write(proc_rpc_notify_line(method, params).bytes()).ignore_err("stdio plugin notify")
+          }
+        }
+        Some(ProcReq.Line(text: text)) => {
+          let v = json.parse_value(text) ?? _ => continue
+          match v.get("method") {
+            Some(json.Value.Str(m)) => {
+              // A request (with id) or notification (without) from the plugin.
+              let params = v.get("params") ?? jobj([])
+              let rid: json.Value? = match v.get("id") {
+                Some(json.Value.Null) | None => None
+                Some(idv) => Some(idv)
+              }
+              match host {
+                None => match rid {
+                  Some(idv) => {
+                    let _ = child.write(proc_rpc_result_line(idv, Err("host not ready: ${m}")).bytes()).ignore_err("stdio plugin answer")
+                  }
+                  None => {}
+                }
+                Some(h) => {
+                  let _ = live.add(1)
+                  tasks.spawn(fn() {
+                    defer { let _ = live.add(-1) }
+                    let res = h(m, params)
+                    match rid {
+                      Some(idv) => req_ch.send(ProcReq.Answer(id: idv, result: res))
+                      None => {}
+                    }
+                  })
+                }
+              }
+            }
+            _ => match v.get("id") {
+              Some(json.Value.Int(rid)) => match pending.remove(rid) {
+                Some(pc) => {
+                  let res: Result[json.Value, Str] = match v.get("error") {
+                    Some(err_v) => Err("stdio plugin error (${pc.method}): ${err_v.encode()}")
+                    None => Ok(v.get("result") ?? jobj([]))
+                  }
+                  pc.reply.send(res)
+                }
+                None => {} // late reply after a timeout, or an unknown id
+              }
+              _ => {}
+            }
+          }
+        }
+        Some(ProcReq.Answer(id: idv, result: res)) => {
+          if dead == "" {
+            let _ = child.write(proc_rpc_result_line(idv, res).bytes()).ignore_err("stdio plugin answer")
+          }
+        }
+        Some(ProcReq.Host(handler: h)) => host = Some(h)
+        Some(ProcReq.Tick) => {
+          let now = clock.now().unix_millis()
+          for (id, pc) in pending.entries() {
+            if now >= pc.deadline_ms {
+              let _ = pending.remove(id)
+              pc.reply.send(Err("stdio plugin timeout/no response for ${pc.method}"))
+            }
+          }
+        }
+        Some(ProcReq.Eof(reason: reason)) => {
+          dead = reason
+          for (_, pc) in pending.entries() {
+            pc.reply.send(Err("${reason} (${pc.method})"))
+          }
+          pending = {}
+        }
+        Some(ProcReq.Shutdown) | None => running = false
+      }
+    }
+
+    stop.set(true)
     let _ = child.write(proc_rpc_notify_line("ambient/shutdown", jobj([])).bytes()).ignore_err("stdio plugin shutdown notify")
     child.kill()
-    let _ = child.wait().ignore_err("stdio plugin wait")
-  }
-  while true {
-    match req_ch.recv() {
-      Some(ProcReq.Call(method: method, params: params, reply: reply_ch)) => {
-        rpc_id = rpc_id + 1
-        let res = proc_rpc_exchange(child, clock, rpc_id, method, params, timeout_ms)
-        let _ = reply_ch.send(res)
+    for (_, pc) in pending.entries() {
+      pc.reply.send(Err("stdio plugin shut down (${pc.method})"))
+    }
+    // Keep answering until every task has finished, so none blocks forever on
+    // the channel or on a call it made into this plugin.
+    while live.get() > 0 {
+      match req_ch.try_recv() {
+        Some(ProcReq.Call(method: method, reply: reply_ch, ..)) => reply_ch.send(Err("stdio plugin shut down (${method})"))
+        Some(_) => {}
+        None => clock.sleep(5ms)
       }
-      Some(ProcReq.Notify(method: method, params: params)) => {
-        let _ = child.write(proc_rpc_notify_line(method, params).bytes()).ignore_err("stdio plugin notify")
-      }
-      Some(ProcReq.Shutdown) | None => break
     }
   }
+  let _ = child.wait().ignore_err("stdio plugin wait")
 }
 
 /// Spawn an external stdio plugin process, run its `ambient/manifest` handshake,
@@ -254,6 +431,19 @@ pub fn start_stdio_plugin(
   Ok((child, manifest, req_ch))
 }
 
+/// Answers a request a stdio plugin sends to the host.
+fn stdio_host_request(rt: Ambient, method: Str, params: json.Value) -> json.Value ! Str uses sync {
+  match method {
+    "ambient/call_service" => rt.call_service(get_str(params, "name"), params.get("input") ?? json.Value.Null)
+    "ambient/get_service" => Ok(rt.get_service(get_str(params, "name")) ?? json.Value.Null)
+    "ambient/emit" => {
+      rt.emit(get_str(params, "event"), params.get("payload") ?? json.Value.Null)
+      Ok(jbool(true))
+    }
+    _ => Err("method not found: ${method}")
+  }
+}
+
 /// Mount an already-started stdio plugin onto `rt`. All declared services,
 /// interceptor hooks, event listeners, and metadata are registered on the plugin's
 /// `EffectScope`, and disposing the plugin automatically sends `Shutdown` to the
@@ -265,6 +455,9 @@ pub fn mount_stdio_bridge(
   req_ch: Chan[ProcReq],
 ) -> StdioPluginHandle ! Str uses sync {
   let shutdown_sent = Atomic.new(false)
+  req_ch.send(ProcReq.Host(handler: fn(method: Str, params: json.Value) -> json.Value ! Str uses sync {
+    stdio_host_request(rt, method, params)
+  }))
   let pid = rt.mount(PluginSpec{
     name: cfg.name,
     coeffects: cfg.coeffects,

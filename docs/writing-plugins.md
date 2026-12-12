@@ -79,7 +79,8 @@ scope sc {
 - **Requests** (`ambient/manifest`, `ambient/service`, `ambient/hook`) carry an integer `id` and need exactly one reply line with the same `id`: `{"jsonrpc":"2.0","id":N,"result":...}` or `{"jsonrpc":"2.0","id":N,"error":...}`. Any JSON value works as `error`; the host reports it as `stdio plugin error (METHOD): <error as JSON>`. A JSON-RPC error object (`{"code":-32601,"message":"..."}`) is recommended.
 - **Notifications** (`ambient/event`, `ambient/shutdown`) carry no `id` and must not be answered.
 - Stdout is the protocol channel: write logs to **stderr**. While waiting for a reply the host skips lines it cannot parse or whose `id` does not match, but gives up after 32 lines or the timeout.
-- Calls are serialized: the host sends one request and waits for its reply before sending the next.
+- Several host requests can be in flight at once, each with its own `id`; answer them in any order. A request not answered within `timeout_ms` fails on the host side, and a late answer is dropped.
+- Messages flow both ways: the plugin may send its own requests to the host at any time after the handshake, including while it is handling a host request (see below). During the handshake the host does not answer them.
 
 ### Handshake: `ambient/manifest`
 
@@ -122,8 +123,20 @@ The plugin's mounted name always comes from `StdioPluginConfig.name`; a `name` i
 - **Event** (notification): `{"jsonrpc":"2.0","method":"ambient/event","params":{"event":"completed","payload":{...}}}`. No reply.
 - **Shutdown** (notification): `{"jsonrpc":"2.0","method":"ambient/shutdown","params":{}}`. No reply; exit promptly. The host kills and reaps the process right after sending it, so do not rely on time to clean up.
 
-### Not supported yet
+### Calling the host from a plugin
 
-The protocol is host-to-plugin only: a plugin cannot call host services or emit events back onto the bus, and only one call is in flight per plugin at a time.
+After the handshake a plugin can send these to the host. Requests carry an `id` of the plugin's choosing (a number or a string) and get one reply with that `id`; the host answers errors as `{"code":-32000,"message":"..."}`.
+
+- **Call a service** (request): `{"jsonrpc":"2.0","id":900,"method":"ambient/call_service","params":{"name":"core:upper","input":"hi"}}`
+  - Reply: `{"jsonrpc":"2.0","id":900,"result":"HI"}`, or an error when the service fails or is not available.
+- **Read a value service** (request): `{"jsonrpc":"2.0","id":901,"method":"ambient/get_service","params":{"name":"ui:theme"}}`
+  - Reply: the value, or `null` when nothing provides it.
+- **Emit an event** (notification): `{"jsonrpc":"2.0","method":"ambient/emit","params":{"event":"mail:new","payload":{...}}}`. No reply. Sent as a request (with an `id`), it is answered with `true` once every listener has run.
+
+Each plugin request runs on its own host task, so a plugin may call back while a host request to it is still pending, even into one of its own services: the host then sends that service call to the plugin while the plugin waits for its own answer, so a plugin that calls back must keep reading and answering host requests while it waits. See [testdata/stdio-callback-plugin.sh](../testdata/stdio-callback-plugin.sh).
+
+A plugin can call any service the runtime has and emit any event; there are no per-plugin permissions yet, so only mount plugins you trust.
+
+When the plugin exits, every pending call fails with `stdio plugin exited`, and so does every later one until the plugin is disposed.
 
 See [examples/stdio-plugin/plugin.sh](../examples/stdio-plugin/plugin.sh) for a minimal working example; the test `examples/stdio-plugin example plugin completes the protocol` in `ambient_test.xo` runs it.

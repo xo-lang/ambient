@@ -492,3 +492,61 @@ test "examples/stdio-plugin example plugin completes the protocol" uses (clock, 
     expect(rt.call_service("example:ping", jobj([])).is_err()) == true
   }
 }
+
+test "stdio plugin calls back into the host, answers out of order, times out, and dies cleanly" uses (clock, fs, proc) {
+  let rt = new_ambient()
+  let got = Atomic.new(0)
+  let _core = rt.mount(PluginSpec{
+    name: "core",
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("core:upper", fn(_v: json.Value) -> json.Value ! Str uses sync {
+        Ok(jstr("HI"))
+      })
+      let _ = ctx.on("from-plugin", fn(p: json.Value) { let _ = got.add(get_int(p, "n", 0)) })
+      Ok(())
+    },
+  })?
+  let cfg = StdioPluginConfig{name: "cb", command: "./testdata/stdio-callback-plugin.sh", timeout_ms: 500}
+  let (child, manifest, req_ch) = start_stdio_plugin(os.proc, os.clock, cfg)?
+  expect(manifest.services.len()) == 9
+  scope sc {
+    sc.spawn(fn() {
+      run_stdio_plugin_actor(child, os.clock, req_ch, cfg.timeout_ms)
+    })
+    let handle = mount_stdio_bridge(rt, cfg, manifest, req_ch)?
+
+    // The plugin calls a host service while the host's call to it is pending.
+    expect(rt.call_service("cb:relay", jobj([]))?) == jstr("HI")
+    // ...and through the host into one of its own services (re-entrant).
+    expect(rt.call_service("cb:self", jobj([]))?) == jstr("echo")
+    // A host-side failure reaches the plugin as a JSON-RPC error.
+    expect(rt.call_service("cb:missing", jobj([]))?) == jstr("error")
+
+    // The plugin emits onto the host's event bus (handled on its own task).
+    expect(rt.call_service("cb:emit", jobj([]))?) == jbool(true)
+    var waited = 0
+    while got.get() == 0 && waited < 200 {
+      os.clock.sleep(10ms)
+      waited = waited + 1
+    }
+    expect(got.get()) == 1
+
+    // Two calls in flight: the slow one is answered after the fast one.
+    let slow: Chan[Result[json.Value, Str]] = Chan.new(1)
+    sc.spawn(fn() {
+      slow.send(rt.call_service("cb:slow", jobj([])))
+    })
+    os.clock.sleep(200ms)
+    expect(rt.call_service("cb:fast", jobj([]))?) == jstr("fast")
+    expect(slow.recv() ?? Err("closed")) == Ok(jstr("slow"))
+
+    // A call the plugin never answers times out; the plugin keeps working.
+    expect(rt.call_service("cb:never", jobj([])).is_err()) == true
+    expect(rt.call_service("cb:echo", jobj([]))?) == jstr("echo")
+
+    // When the plugin dies, its pending and later calls fail instead of hanging.
+    expect(rt.call_service("cb:die", jobj([])).is_err()) == true
+    expect(rt.call_service("cb:echo", jobj([])).is_err()) == true
+    rt.dispose_plugin(handle.plugin_id)
+  }
+}
