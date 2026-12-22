@@ -1,7 +1,7 @@
 # Plugin contracts: what a plugin provides and may touch
 
-Status: Proposed (prototyped 2026-12-22 on branch `effects-prototype`; not
-released)
+Status: Accepted (owner, 2026-12-22, with `Context.rt` made private;
+prototyped on branch `effects-prototype`, not released)
 
 ## Problem
 
@@ -35,9 +35,10 @@ the shape of each input and output, and the events and hooks it uses
 
 ## Limits
 
-- `ctx.rt` is public and acts as the host, so a compiled-in plugin can go
-  around its contract. For those, a contract catches mistakes; it is not a
-  security boundary. Stdio plugins have no such path.
+- `Context` has no public way to the runtime (Hxo never used `ctx.rt`), but
+  a compiled-in plugin that is handed the runtime itself, or shares state
+  with one that is, can still act as the host. Hand the runtime only to the
+  application's own startup code.
 - A contract does not limit what a stdio process does outside Ambient:
   files, network, other processes.
 - Labels and `run_pipeline` are not covered.

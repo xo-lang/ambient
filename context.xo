@@ -45,6 +45,9 @@ struct PluginNode[fx: Effects] {
   config_rev: Int
   /// What the plugin tried beyond its contract since it last activated.
   refused: List[Str]
+  /// Handlers of this plugin running now, and whether new ones may start.
+  busy: Atomic[Int]
+  draining: Bool
 }
 
 struct RuntimeInner[fx: Effects] {
@@ -71,9 +74,9 @@ pub struct Ambient[fx: Effects] {
 /// `EffectScope` and automatically unwind in LIFO order when the plugin
 /// deactivates, fails, or disposes.
 pub struct Context[fx: Effects] {
-  pub rt: Ambient[fx]
+  rt: Ambient[fx]
   pub plugin_id: Int
-  pub scope: EffectScope
+  scope: EffectScope
   pub config: json.Value
 }
 
@@ -199,6 +202,8 @@ fn (rt: Ambient[fx]) mount_under(parent_id: Int, spec: PluginSpec[fx]) -> Int ! 
     last_error: "",
     config_rev: 1,
     refused: [],
+    busy: Atomic.new(0),
+    draining: false,
   }
   let _ = rt.inner.with(fn(var st: RuntimeInner[fx]) -> Int {
     st.plugins.put(pid, node)
@@ -267,6 +272,58 @@ fn (rt: Ambient[fx]) dispose_quiet(pid: Int) -> Bool uses sync {
     }
     None => false
   }
+}
+
+/// How often `retire_plugin` looks whether the running handlers finished.
+const DRAIN_POLL = 2ms
+
+/// Dispose a plugin once its running handlers finish: new calls, events and
+/// hooks skip it at once (a service it shadowed serves again), and its effects
+/// unwind only when nothing of it runs. If something still runs after `within`,
+/// the plugin takes work again and an error says so; `dispose_plugin` never
+/// waits. A handler must not retire its own plugin: it would wait for itself.
+pub fn (rt: Ambient[fx]) retire_plugin(pid: Int, clock: Clock[clock], within: Duration = 10s) -> () ! Str uses (clock, sync, fx) {
+  let node = rt.set_draining(pid, true) ?? return Err("plugin not found or disposed: ${pid}")
+  let until = clock.now() + within
+  while node.busy.get() > 0 {
+    if clock.now() >= until {
+      let _ = rt.set_draining(pid, false)
+      return Err("plugin '${node.spec.name}' still has ${node.busy.get()} running after ${within}; not disposed")
+    }
+    clock.sleep(DRAIN_POLL)
+  }
+  rt.dispose_plugin(pid)
+  Ok(())
+}
+
+fn (rt: Ambient[fx]) set_draining(pid: Int, on: Bool) -> PluginNode[fx]? uses sync {
+  rt.inner.with(fn(var st: RuntimeInner[fx]) -> PluginNode[fx]? {
+    let n0 = st.plugins.get(pid) ?? return None
+    if is_state_disposed(n0.state) { return None }
+    var n = n0
+    n.draining = on
+    st.plugins.put(pid, n)
+    Some(n)
+  })
+}
+
+fn is_draining_locked[fx: Effects](st: RuntimeInner[fx], pid: Int) -> Bool {
+  st.plugins.get(pid).map(fn(n) { n.draining || is_state_disposed(n.state) }) ?? false
+}
+
+/// Counts one more running handler of `pid` and returns the counter, which the
+/// caller takes one from when the handler ends.
+fn start_locked[fx: Effects](st: RuntimeInner[fx], pid: Int) -> Atomic[Int] uses sync {
+  let busy = st.plugins.get(pid).map(fn(n) { n.busy }) ?? Atomic.new(0)
+  let _ = busy.add(1)
+  busy
+}
+
+/// `start_locked`, or None when the plugin is being retired or is gone.
+fn (rt: Ambient[fx]) start(pid: Int) -> Atomic[Int]? uses sync {
+  rt.inner.with(fn(st: RuntimeInner[fx]) -> Atomic[Int]? {
+    if is_draining_locked(st, pid) { None } else { Some(start_locked(st, pid)) }
+  })
 }
 
 /// Dispose the entire runtime (all mounted plugins in reverse mount order, then root scope).
@@ -443,6 +500,7 @@ pub fn (rt: Ambient[fx]) reconcile_coeffects() uses (sync, fx) {
               if ev.satisfied {
                 var n = n0
                 n.refused = []
+                n.draining = false
                 match contract_conflict_locked(st, n0) {
                   Some(why) => {
                     n.state = PluginState.Failed
@@ -583,6 +641,31 @@ fn (rt: Ambient[fx]) permit(pid: Int, verb: Str, name: Str) -> () ! Str uses syn
     Some(why) => Err(why)
     None => Ok(())
   }
+}
+
+/// Whether the plugin's contract lets it do `verb` (`provide`, `call`, `emit`,
+/// `listen to`, `intercept`) with `name`; a refusal shows in its status. For
+/// packages that add their own kind of event or call.
+pub fn (ctx: Context[fx]) permit(verb: Str, name: Str) -> () ! Str uses sync {
+  ctx.rt.permit(ctx.plugin_id, verb, name)
+}
+
+/// Run `f` as one of the plugin's handlers, so `retire_plugin` waits for it.
+/// None, without running it, when the plugin is being retired or is gone.
+pub fn (ctx: Context[fx]) run[T](f: fn() -> T uses (sync, fx)) -> T? uses (sync, fx) {
+  let busy = ctx.rt.start(ctx.plugin_id) ?? return None
+  defer { let _ = busy.add(-1) }
+  Some(f())
+}
+
+/// The plugin's name.
+pub fn (ctx: Context[fx]) name() -> Str uses sync {
+  ctx.rt.inner.with(fn(st: RuntimeInner[fx]) -> Str { st.plugins.get(ctx.plugin_id).map(fn(n) { n.spec.name }) ?? "" })
+}
+
+/// Read the current value of an ambient label, if set.
+pub fn (ctx: Context[fx]) get_label(key: Str) -> Str? uses sync {
+  ctx.rt.get_label(key)
 }
 
 /// Register a custom revertible effect on this context's scope.
@@ -728,10 +811,10 @@ pub fn (rt: Ambient[fx]) call_service(name: Str, input: json.Value) -> json.Valu
 
 fn (rt: Ambient[fx]) call_service_as(pid: Int, name: Str, input: json.Value) -> json.Value ! Str uses (sync, fx) {
   rt.permit(pid, "call", name)?
-  let (h, who, shape) = rt.inner.with(fn(st: RuntimeInner[fx]) -> (fn(Caller, json.Value) -> json.Value ! Str uses (sync, fx), Caller, Shape) ! Str {
+  let (h, who, shape, busy) = rt.inner.with(fn(st: RuntimeInner[fx]) -> (fn(Caller, json.Value) -> json.Value ! Str uses (sync, fx), Caller, Shape, Atomic[Int]) ! Str {
     var best: ServiceFnEntry[fx]? = None
     for sf in st.service_fns {
-      if sf.name != name {
+      if sf.name != name || is_draining_locked(st, sf.owner_plugin) {
         continue
       }
       best = match best {
@@ -745,8 +828,9 @@ fn (rt: Ambient[fx]) call_service_as(pid: Int, name: Str, input: json.Value) -> 
       Some(c) => find_contract(c.provides, name).map(fn(s) { s.input }) ?? Shape.Any
       None => Shape.Any
     }
-    Ok((sf.handler, who, shape))
+    Ok((sf.handler, who, shape, start_locked(st, sf.owner_plugin)))
   })?
+  defer { let _ = busy.add(-1) }
   match shape_error(shape, input) {
     Some(why) => return Err("bad input for '${name}'${if who.plugin != "" { " from '${who.plugin}'" } else { "" }}: ${why}")
     None => {}
@@ -788,17 +872,13 @@ pub fn (ctx: Context[fx]) on(event: Str, handler: fn(json.Value) uses (sync, fx)
 
 /// Emit an event to all currently subscribed listeners (snapshotted outside lock).
 pub fn (rt: Ambient[fx]) emit(event: Str, payload: json.Value) uses (sync, fx) {
-  let handlers = rt.inner.with(fn(st: RuntimeInner[fx]) -> List[fn(json.Value) uses (sync, fx)] {
-    var out: List[fn(json.Value) uses (sync, fx)] = []
-    for ev in st.listeners {
-      if ev.event == event {
-        out.push(ev.handler)
-      }
-    }
-    out
+  let handlers = rt.inner.with(fn(st: RuntimeInner[fx]) -> List[EventEntry[fx]] {
+    st.listeners.filter(fn(ev) { ev.event == event })
   })
-  for h in handlers {
-    h(payload)
+  for ev in handlers {
+    let busy = rt.start(ev.owner_plugin) ?? continue
+    defer { let _ = busy.add(-1) }
+    (ev.handler)(payload)
   }
 }
 
@@ -865,6 +945,8 @@ pub fn (rt: Ambient[fx]) run_pipeline(hook: Str, initial: json.Value) -> json.Va
   })
   var cur = initial
   for it in ordered {
+    let busy = rt.start(it.owner_plugin) ?? continue
+    defer { let _ = busy.add(-1) }
     cur = (it.mw)(cur)?
   }
   Ok(cur)

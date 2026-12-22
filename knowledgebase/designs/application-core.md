@@ -1,7 +1,7 @@
 # Ambient as the core of modular applications
 
-Status: Proposed (direction from the owner, 2026-12-22; the details below
-are not yet accepted)
+Status: Accepted in direction (owner, 2026-12-22); each part has its own
+design file
 
 ## Goal
 
@@ -21,7 +21,7 @@ carries none.
 | Effects in handlers | core | prototyped, [runtime-effects.md](runtime-effects.md) |
 | Typed service contracts, checked at mount | core | prototyped, [plugin-contracts.md](plugin-contracts.md) |
 | Caller identity, and what each plugin may call | core | prototyped, [plugin-contracts.md](plugin-contracts.md) |
-| Safe unmount: running calls finish first | core | not designed |
+| Safe unmount: running calls finish first | core | prototyped, [safe-unmount.md](safe-unmount.md) |
 | `store`: SQLite, migrations per plugin, transactions | package | not designed |
 | `events`: durable events, saved with the change, retried | package | not designed |
 | `app`: startup, config, CLI commands, health, shutdown | package | extracted from a real application later |

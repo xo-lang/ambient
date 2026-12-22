@@ -1,0 +1,98 @@
+// Safe unmount: retire_plugin waits for running handlers.
+use std/json
+
+/// `slow:go` says it started, then waits to be let go.
+fn slow_plugin(started: Chan[Int], go: Chan[Int], undone: Atomic[Int], seen: Atomic[Int]) -> PluginSpec[sync] {
+  PluginSpec{
+    name: "slow",
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.effect("mark", fn() { let _ = undone.add(1) })
+      let _ = ctx.provide_fn("slow:go", fn(_v: json.Value) -> json.Value ! Str uses sync {
+        started.send(1)
+        let _ = go.recv()
+        // Its effects must still be in place here.
+        seen.set(undone.get())
+        Ok(jstr("finished"))
+      }, 10)
+      let _ = ctx.on("tick", fn(_v: json.Value) { let _ = seen.add(100) })
+      let _ = ctx.intercept("shape", 1, fn(_v: json.Value) -> json.Value ! Str { Ok(jstr("slow")) })
+      Ok(())
+    },
+  }
+}
+
+fn fallback_plugin() -> PluginSpec[sync] {
+  PluginSpec{name: "fallback", apply: fn(ctx: Context) -> () ! Str uses sync {
+    let _ = ctx.provide_fn("slow:go", fn(_v: json.Value) -> json.Value ! Str { Ok(jstr("fallback")) })
+    Ok(())
+  }}
+}
+
+test "retire waits for a running call, and new work skips the plugin meanwhile" uses clock {
+  let (started, go) = (Chan[Int].new(1), Chan[Int].new(1))
+  let (undone, seen) = (Atomic.new(0), Atomic.new(-1))
+  let rt = new_ambient()
+  let _ = rt.mount(fallback_plugin())?
+  let pid = rt.mount(slow_plugin(started, go, undone, seen))?
+  let first = Chan[Result[json.Value, Str]].new(1)
+  let retired = Chan[Result[(), Str]].new(1)
+  scope sc {
+    sc.spawn(fn() { first.send(rt.call_service("slow:go", jstr("x"))) })
+    let _ = started.recv()
+    sc.spawn(fn() { retired.send(rt.retire_plugin(pid, os.clock)) })
+    // New work goes elsewhere as soon as the retirement starts.
+    var said = jstr("")
+    for _ in 0..500 {
+      os.clock.sleep(1ms)
+      if rt.run_pipeline("shape", jstr("plain"))? == jstr("plain") {
+        said = rt.call_service("slow:go", jstr("y"))?
+        break
+      }
+    }
+    expect(said) == jstr("fallback")
+    rt.emit("tick", jstr(""))
+    expect(seen.get()) == -1
+    expect(undone.get()) == 0
+    go.send(1)
+  }
+  expect(first.recv()) == Some(Ok(jstr("finished")))
+  expect(retired.recv()) == Some(Ok(()))
+  expect(seen.get()) == 0
+  expect(undone.get()) == 1
+}
+
+test "retire gives up after its time and the plugin works again" uses clock {
+  let (started, go) = (Chan[Int].new(1), Chan[Int].new(1))
+  let (undone, seen) = (Atomic.new(0), Atomic.new(-1))
+  let rt = new_ambient()
+  let pid = rt.mount(slow_plugin(started, go, undone, seen))?
+  scope sc {
+    sc.spawn(fn() { let _ = rt.call_service("slow:go", jstr("x")).is_ok() })
+    let _ = started.recv()
+    let got = rt.retire_plugin(pid, os.clock, 20ms)
+    expect(got.is_err()) == true
+    expect(undone.get()) == 0
+    expect(rt.run_pipeline("shape", jstr("plain"))?) == jstr("slow")
+    go.send(1)
+  }
+  rt.retire_plugin(pid, os.clock)?
+  expect(undone.get()) == 1
+  expect(rt.retire_plugin(pid, os.clock).is_err()) == true
+}
+
+test "ctx.run counts as a handler, and does nothing once the plugin is gone" uses clock {
+  let rt = new_ambient()
+  let kept: Mutex[Context[sync]?] = Mutex.new(None)
+  let pid = rt.mount(PluginSpec{name: "p", apply: fn(ctx: Context) -> () ! Str uses sync {
+    kept.with(fn(var k: Context[sync]?) {
+      k = Some(ctx)
+      0
+    })
+    Ok(())
+  }})?
+  let ctx = kept.with(fn(k: Context[sync]?) -> Context[sync]? { k }) ?? return Err("no context")
+  expect(ctx.name()) == "p"
+  expect(ctx.run(fn() -> Int { 7 })) == Some(7)
+  rt.retire_plugin(pid, os.clock)?
+  expect(ctx.run(fn() -> Int { 7 })) == None
+}
