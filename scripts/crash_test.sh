@@ -3,11 +3,22 @@
 # moment ROUNDS times (default 40), then checks that every task it reported is
 # saved and that each saved task has exactly one message. A variant that saves
 # the task and the event separately must fail, or the test proves nothing.
+# First, 20 times, 12 processes start at once on a database that does not exist
+# yet: each must succeed (migrations take a lock).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 XO=${XO_BIN:-xo}; ROUNDS=${ROUNDS:-40}
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 "$XO" build -o "$t/crash" ./testdata/crash
+
+failed=0
+for ((r = 0; r < 20; r++)); do
+	pids=()
+	for ((i = 0; i < 12; i++)); do "$t/crash" finish "$t/start$r.db" > /dev/null 2>> "$t/start.err" & pids+=($!); done
+	for p in "${pids[@]}"; do wait "$p" || failed=$((failed + 1)); done
+done
+echo "first starts: $failed of 240 failed"
+[ "$failed" = 0 ] || { echo "FAIL: processes that start together collide"; head -2 "$t/start.err"; exit 1; }
 
 run() { # NAME: kills, then prints "TASKS MESSAGES DISTINCT LOST"
 	local db=$t/$1.db out=$t/$1.out i pid; : > "$out"

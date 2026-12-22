@@ -53,3 +53,14 @@ test "a transaction is all or nothing" uses clock, fs, net.dial, log {
   expect(st.query("SELECT id FROM tasks")?.len()) == 81
   st.close()?
 }
+
+test "a migration that fails changes nothing, and an old one is refused" uses clock, fs, net.dial, log {
+  let dir = temp(os.fs, os.clock, "mig")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let st = open(os.net, os.fs, os.clock, "${dir}/a.db")?
+  expect(st.migrate("tasks", [("00002_a.sql", ONE), ("00003_b.sql", "-- +goose Up\nCREATE TABLE tasks_b (n INTEGER);\nINSERT INTO nowhere VALUES (1);\n")]).is_err()) == true
+  expect(st.query("SELECT name FROM sqlite_master WHERE name LIKE 'tasks%'")?.len()) == 0
+  st.migrate("tasks", [("00002_a.sql", ONE)])?
+  expect(st.migrate("tasks", [("00001_z.sql", "-- +goose Up\nCREATE TABLE tasks_z (n INTEGER);\n"), ("00002_a.sql", ONE)])) == Err("store: tasks: 00001_z.sql is older than version 2, which has run")
+  st.close()?
+}

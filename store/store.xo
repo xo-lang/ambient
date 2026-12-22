@@ -53,22 +53,47 @@ fn created_tables(sql_text: Str) -> List[Str] {
   out
 }
 
-/// Applies `owner`'s migrations that have not run, in order. Each is
-/// `(NAME, SQL)` with a goose file name (`00001_start.sql`) and text
+/// Applies `owner`'s migrations that have not run, in order, all or none. Each
+/// is `(NAME, SQL)` with a goose file name (`00001_start.sql`) and text
 /// (`-- +goose Up`). `owner` is a plugin name, and every table must be `OWNER`
 /// or start with `OWNER_`, so two plugins cannot claim one table; versions are
-/// kept in `OWNER_migrations`.
-pub fn (s: Store) migrate(owner: Str, files: List[(Str, Str)]) -> () ! Str uses (net.dial, fs, clock, log) {
+/// kept in `OWNER_migrations`. Processes that start together wait for each
+/// other (std/migrate takes no lock on SQLite, so only its parser is used).
+pub fn (s: Store) migrate(owner: Str, files: List[(Str, Str)]) -> () ! Str uses (net.dial, fs, clock, sync) {
   if !is_name(owner) { return Err("store: plugin name '${owner}' must be a-z, 0-9 and _ to own tables") }
   var ms: List[migrate.Migration] = []
   for (name, text) in files {
     for t in created_tables(text) {
       if t != owner && !t.starts_with("${owner}_") { return Err("store: ${name}: table '${t}' is not '${owner}' or '${owner}_...'") }
     }
-    ms.push(migrate.parse(name, text) ?? e => return Err("store: ${owner}: ${e}"))
+    let m = migrate.parse(name, text) ?? e => return Err("store: ${owner}: ${e}")
+    if m.version < 1 || ms.any(fn(x) { x.version == m.version }) { return Err("store: ${owner}: ${name}: its name must start with a new version number") }
+    if !m.tx { return Err("store: ${owner}: ${name}: NO TRANSACTION is not supported") }
+    ms.push(m)
   }
-  let _ = migrate.up_list(s.db, ms, s.clock, table: "${owner}_migrations", dialect: migrate.Dialect.Sqlite) ?? e => return Err("store: ${owner}: ${e}")
-  Ok(())
+  ms = ms.sort_by(fn(m) { m.version })
+  let bad = fn(e: sql.SqlErr) -> Str { "store: ${owner}: migrate: ${e}" }
+  // The usual start has nothing to do, and takes no write lock to see it.
+  let table = "${owner}_migrations"
+  let exists = s.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", [sql.str(table)]).map_err(bad)?
+  if !exists.is_empty() {
+    let done = s.db.query("SELECT version FROM ${table}").map_err(bad)?
+    if ms.all(fn(m) { done.any(fn(r) { r.int("version") == Ok(m.version) }) }) { return Ok(()) }
+  }
+  let now = s.now_ms()
+  s.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let _ = tx.exec("CREATE TABLE IF NOT EXISTS ${table} (version INTEGER PRIMARY KEY, name TEXT NOT NULL, at_ms INTEGER NOT NULL)").map_err(bad)?
+    let newest = tx.query_one("SELECT coalesce(max(version), 0) AS v FROM ${table}").map_err(bad)?.int("v").map_err(bad)?
+    for m in ms {
+      if !tx.query("SELECT 1 FROM ${table} WHERE version = ?", [sql.int(m.version)]).map_err(bad)?.is_empty() { continue }
+      if m.version < newest { return Err("store: ${owner}: ${m.name} is older than version ${newest}, which has run") }
+      for (i, q) in m.up.indexed() {
+        let _ = tx.exec(q) ?? e => return Err("store: ${owner}: ${m.name}, statement ${i + 1}: ${e}")
+      }
+      let _ = tx.exec("INSERT INTO ${table} (version, name, at_ms) VALUES (?, ?, ?)", [sql.int(m.version), sql.str(m.name), sql.int(now)]).map_err(bad)?
+    }
+    Ok(())
+  })
 }
 
 /// Runs `f` in one transaction: committed when it returns Ok, undone when it

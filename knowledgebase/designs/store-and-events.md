@@ -1,7 +1,6 @@
 # `store` and `events`: one database, durable events
 
-Status: Proposed (prototyped 2026-12-22 on branch `effects-prototype`; not
-released)
+Status: Accepted 2026-12-22 (built on branch `effects-prototype`; not released)
 
 Two optional packages. An application that imports neither links no SQLite.
 
@@ -13,6 +12,9 @@ in `apply`, may create only tables named after itself (`tasks`,
 
 - A transaction takes the write lock when it begins, so it does not fail
   halfway because another writer came first.
+- Migrations run in one transaction, so processes that start together on a
+  new file wait for each other. `std/migrate` takes no lock on SQLite (10 of
+  240 such starts failed), so only its parser is used.
 - The table names are checked in `CREATE TABLE` only. Nothing stops a
   plugin's query from reading another's table; the rule in
   [application-core.md](application-core.md) is for reviewers.
