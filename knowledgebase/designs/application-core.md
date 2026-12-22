@@ -22,8 +22,8 @@ carries none.
 | Typed service contracts, checked at mount | core | prototyped, [plugin-contracts.md](plugin-contracts.md) |
 | Caller identity, and what each plugin may call | core | prototyped, [plugin-contracts.md](plugin-contracts.md) |
 | Safe unmount: running calls finish first | core | prototyped, [safe-unmount.md](safe-unmount.md) |
-| `store`: SQLite, migrations per plugin, transactions | package | not designed |
-| `events`: durable events, saved with the change, retried | package | not designed |
+| `store`: SQLite, migrations per plugin, transactions | package | prototyped, [store-and-events.md](store-and-events.md) |
+| `events`: durable events, saved with the change, retried | package | prototyped, [store-and-events.md](store-and-events.md) |
 | `app`: startup, config, CLI commands, health, shutdown | package | extracted from a real application later |
 | `web`: routes, login hooks, live panels | package | extracted from a real application later |
 | `testkit`: contract tests, crash tests, fake services | package | not designed |
@@ -40,7 +40,7 @@ carries none.
   process. Untrusted plugins run as stdio plugins with permissions
   enforced by the host.
 
-## What exists today (v0.1.1)
+## What v0.1.1 lacks
 
 - `emit` calls listeners in memory, one after another; a crash loses the
   event (`Ambient.emit` in `context.xo`).

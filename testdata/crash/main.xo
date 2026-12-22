@@ -1,0 +1,89 @@
+// The program scripts/crash_test.sh kills: `tasks` publishes an event for each
+// task it adds, and `messages` writes one message for each event.
+//
+//   crash work DB PREFIX   adds tasks and delivers until killed, printing each
+//                          title once its transaction committed
+//   crash finish DB        delivers what is left and prints
+//                          "TASKS MESSAGES DISTINCT"; then every title
+//
+// CRASH_BROKEN=1 saves the task and its event in two transactions, which the
+// test must catch.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/events
+use github.com/xo-lang/ambient/store
+use std/json
+use std/sql
+
+fn tasks(st: store.Store, bus: events.Bus[(net.dial, fs, clock, log)], broken: Bool) -> ambient.PluginSpec[(net.dial, fs, clock, log)] {
+  ambient.PluginSpec{
+    name: "tasks",
+    contract: Some(ambient.PluginContract{
+      provides: [ambient.ServiceContract{name: "tasks:add", input: ambient.Shape.Fields(fields: [("title", "str")])}],
+      emits: ["tasks.added"],
+    }),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log)]) -> () ! Str uses sync, net.dial, fs, clock, log {
+      st.migrate("tasks", [("00001_tasks.sql", "-- +goose Up\nCREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n")])?
+      let save = fn(tx: sql.Tx[fs], v: json.Value) -> () ! Str uses net.dial, fs {
+        let _ = tx.exec("INSERT INTO tasks (title) VALUES (?)", [sql.str(ambient.get_str(v, "title"))]) ?? e => return Err("${e}")
+        Ok(())
+      }
+      let _ = ctx.provide_fn("tasks:add", fn(v: json.Value) -> json.Value ! Str uses sync, net.dial, fs, clock, log {
+        if broken { st.tx(fn(tx: sql.Tx[fs]) -> () ! Str { save(tx, v) })? }
+        st.tx(fn(tx: sql.Tx[fs]) -> json.Value ! Str {
+          if !broken { save(tx, v)? }
+          Ok(ambient.jint(bus.publish(ctx, tx, "tasks.added", v)?))
+        })
+      })
+      Ok(())
+    },
+  }
+}
+
+fn messages(st: store.Store, bus: events.Bus[(net.dial, fs, clock, log)]) -> ambient.PluginSpec[(net.dial, fs, clock, log)] {
+  ambient.PluginSpec{
+    name: "messages",
+    contract: Some(ambient.PluginContract{listens: ["tasks.added"]}),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log)]) -> () ! Str uses sync, net.dial, fs, clock, log {
+      st.migrate("messages", [("00001_messages.sql", "-- +goose Up\nCREATE TABLE messages (body TEXT NOT NULL);\n")])?
+      bus.subscribe(ctx, "tasks.added", fn(tx: sql.Tx[fs], ev: events.Event) -> () ! Str uses sync, net.dial, fs, clock, log {
+        let _ = tx.exec("INSERT INTO messages (body) VALUES (?)", [sql.str(ambient.get_str(ev.payload, "title"))]) ?? e => return Err("${e}")
+        Ok(())
+      })
+    },
+  }
+}
+
+fn main(os: Os) ! {
+  let args = os.env.args()
+  if args.len() < 2 { return Err("usage: crash work DB PREFIX | crash finish DB") }
+  let st = store.open(os.net, os.fs, os.clock, args[1])?
+  let rt: ambient.Ambient[(net.dial, fs, clock, log)] = ambient.new_ambient_with()
+  let bus = events.new_bus(rt, st)?
+  let _ = rt.mount(messages(st, bus))?
+  let _ = rt.mount(tasks(st, bus, os.env.get("CRASH_BROKEN").is_some()))?
+  if args[0] == "work" && args.len() > 2 {
+    scope sc {
+      sc.spawn(fn() { bus.run(Atomic.new(false), fn(e: Str) { let _ = e }) })
+      for t in 0..3 {
+        sc.spawn(fn() {
+          var n = 0
+          while true {
+            let title = "${args[2]}.${t}.${n}"
+            match rt.call_service("tasks:add", ambient.jobj([("title", ambient.jstr(title))])) {
+              Ok(_) => os.stdio.println(title)
+              Err(e) => os.stdio.eprintln(e)
+            }
+            n = n + 1
+            os.clock.sleep(1ms)
+          }
+        })
+      }
+    }
+  } else {
+    while bus.deliver_due()? > 0 {}
+    let count = fn(q: Str) -> Int ! uses net.dial, fs, sync { st.query(q)?[0].int("n")? }
+    os.stdio.println("${count("SELECT count(*) AS n FROM tasks")?} ${count("SELECT count(*) AS n FROM messages")?} ${count("SELECT count(DISTINCT body) AS n FROM messages")?}")
+    for r in st.query("SELECT title FROM tasks ORDER BY title")? { os.stdio.println(r.str("title")?) }
+    st.close()?
+  }
+}

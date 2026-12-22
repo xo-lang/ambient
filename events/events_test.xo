@@ -1,0 +1,209 @@
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/store
+use std/json
+use std/sql
+
+const NOTES = "-- +goose Up\nCREATE TABLE inbox (event_id INTEGER, body TEXT NOT NULL);\n"
+
+fn temp(files: Fs, clock_: Clock[clock], name: Str) -> Str ! uses (clock, fs) {
+  let dir = "/tmp/xo_ambient_${name}_${clock_.now().unix_nanos()}"
+  files.create_dir_all(dir)?
+  dir
+}
+
+fn tasks_plugin(st: store.Store, bus: Bus[(net.dial, fs, clock, log)]) -> ambient.PluginSpec[(net.dial, fs, clock, log)] {
+  ambient.PluginSpec{
+    name: "tasks",
+    contract: Some(ambient.PluginContract{provides: [ambient.ServiceContract{name: "tasks:add"}], emits: ["tasks.added"]}),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log)]) -> () ! Str uses sync, net.dial, fs, clock, log {
+      st.migrate("tasks", [("00001_a.sql", "-- +goose Up\nCREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n")])?
+      let _ = ctx.provide_fn("tasks:add", fn(v: json.Value) -> json.Value ! Str uses sync, net.dial, fs, clock, log {
+        st.tx(fn(tx: sql.Tx[fs]) -> json.Value ! Str {
+          let _ = tx.exec("INSERT INTO tasks (title) VALUES (?)", [sql.str(ambient.get_str(v, "title"))]) ?? e => return Err("${e}")
+          let id = bus.publish(ctx, tx, if ambient.get_str(v, "topic") != "" { ambient.get_str(v, "topic") } else { "tasks.added" }, v)?
+          if ambient.get_bool(v, "fail", false) { return Err("undone") }
+          Ok(ambient.jint(id))
+        })
+      })
+      Ok(())
+    },
+  }
+}
+
+/// Writes each event's title to `inbox`. `trouble` says what goes wrong after
+/// the write: "err", "fault" or "".
+fn inbox_plugin(st: store.Store, bus: Bus[(net.dial, fs, clock, log)], trouble: Mutex[Str]) -> ambient.PluginSpec[(net.dial, fs, clock, log)] {
+  ambient.PluginSpec{
+    name: "inbox",
+    contract: Some(ambient.PluginContract{listens: ["tasks.*"]}),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log)]) -> () ! Str uses sync, net.dial, fs, clock, log {
+      st.migrate("inbox", [("00001_a.sql", NOTES)])?
+      bus.subscribe(ctx, "tasks.added", fn(tx: sql.Tx[fs], ev: Event) -> () ! Str uses sync, net.dial, fs, clock, log {
+        let _ = tx.exec("INSERT INTO inbox (event_id, body) VALUES (?, ?)", [sql.int(ev.id), sql.str("${ev.source}: ${ambient.get_str(ev.payload, "title")}")]) ?? e => return Err("${e}")
+        match trouble.with(fn(t: Str) -> Str { t }) {
+          "err" => Err("no luck")
+          "fault" => fault("broken handler")
+          _ => Ok(())
+        }
+      })
+    },
+  }
+}
+
+fn bodies(st: store.Store) -> List[Str] ! uses (net.dial, fs) {
+  var out: List[Str] = []
+  for r in st.query("SELECT body FROM inbox ORDER BY event_id")? { out.push(r.str("body")?) }
+  out
+}
+
+fn add(rt: ambient.Ambient[(net.dial, fs, clock, log)], title: Str) -> json.Value ! Str uses (sync, net.dial, fs, clock, log) {
+  rt.call_service("tasks:add", ambient.jobj([("title", ambient.jstr(title))]))
+}
+
+test "an event reaches its subscriber once, and not when its change is undone" uses clock, fs, net.dial, log {
+  let dir = temp(os.fs, os.clock, "ev")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let st = store.open(os.net, os.fs, os.clock, "${dir}/a.db")?
+  let rt: ambient.Ambient[(net.dial, fs, clock, log)] = ambient.new_ambient_with()
+  let bus = new_bus(rt, st)?
+  let _ = rt.mount(tasks_plugin(st, bus))?
+  let _ = add(rt, "before anyone listens")?
+  let _ = rt.mount(inbox_plugin(st, bus, Mutex.new("")))?
+  let _ = add(rt, "one")?
+  expect(rt.call_service("tasks:add", ambient.jobj([("title", ambient.jstr("two")), ("fail", ambient.jbool(true))])).is_err()) == true
+  let _ = add(rt, "three")?
+  expect(bus.deliver_due()?) == 2
+  expect(bus.deliver_due()?) == 0
+  expect(bodies(st)?) == ["tasks: one", "tasks: three"]
+  // Handled events leave no rows behind, and can be pruned.
+  expect(st.query("SELECT 1 FROM ambient_deliveries")?.len()) == 0
+  expect(bus.prune(st.now_ms() + 1000)?) == 3
+  // The contract covers durable events too, and a refused publish undoes the change.
+  let r = rt.call_service("tasks:add", ambient.jobj([("title", ambient.jstr("x")), ("topic", ambient.jstr("other"))]))
+  expect(r) == Err("plugin 'tasks' may not emit 'other': its contract does not list it")
+  expect(st.query("SELECT 1 FROM tasks")?.len()) == 3
+  st.close()?
+}
+
+test "events wait while the subscriber is unmounted, also across a restart" uses clock, fs, net.dial, log {
+  let dir = temp(os.fs, os.clock, "away")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  for round in 0..2 {
+    let st = store.open(os.net, os.fs, os.clock, "${dir}/a.db")?
+    let rt: ambient.Ambient[(net.dial, fs, clock, log)] = ambient.new_ambient_with()
+    let bus = new_bus(rt, st)?
+    let _ = rt.mount(tasks_plugin(st, bus))?
+    let pid = rt.mount(inbox_plugin(st, bus, Mutex.new("")))?
+    if round == 0 {
+      let _ = add(rt, "one")?
+      expect(bus.deliver_due()?) == 1
+      rt.retire_plugin(pid, os.clock)?
+      let _ = add(rt, "two")?
+      let _ = add(rt, "three")?
+      expect(bus.deliver_due()?) == 0
+      expect(bus.prune(st.now_ms() + 1000)?) == 1
+    } else {
+      expect(bus.deliver_due()?) == 2
+      expect(bodies(st)?) == ["tasks: one", "tasks: two", "tasks: three"]
+    }
+    rt.shutdown()
+    st.close()?
+  }
+}
+
+test "a failing or faulting handler is undone, retried, and given up on" uses clock, fs, net.dial, log {
+  let dir = temp(os.fs, os.clock, "fail")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let st = store.open(os.net, os.fs, os.clock, "${dir}/a.db")?
+  let rt: ambient.Ambient[(net.dial, fs, clock, log)] = ambient.new_ambient_with()
+  let bus = new_bus(rt, st, max_attempts: 3, retry_base: 1ms)?
+  let trouble = Mutex.new("err")
+  let _ = rt.mount(tasks_plugin(st, bus))?
+  let _ = rt.mount(inbox_plugin(st, bus, trouble))?
+  let _ = add(rt, "one")?
+  expect(bus.deliver_due()?) == 0
+  expect(bodies(st)?) == []
+  // A later event is not held up by it.
+  trouble.with(fn(var t: Str) {
+    t = ""
+    0
+  })
+  let _ = add(rt, "two")?
+  os.clock.sleep(10ms)
+  expect(bus.deliver_due()?) == 2
+  expect(bodies(st)?) == ["tasks: one", "tasks: two"]
+  trouble.with(fn(var t: Str) {
+    t = "fault"
+    0
+  })
+  let _ = add(rt, "three")?
+  for _ in 0..5 {
+    expect(bus.deliver_due()?) == 0
+    os.clock.sleep(10ms)
+  }
+  let d = bus.dead()?
+  expect(d.len()) == 1
+  expect((d[0].subscriber, d[0].topic, d[0].attempts)) == ("inbox", "tasks.added", 3)
+  expect(d[0].error.contains("broken handler")) == true
+  // Dead events are never pruned; revived, they are handled.
+  expect(bus.prune(st.now_ms() + 1000)?) == 2
+  trouble.with(fn(var t: Str) {
+    t = ""
+    0
+  })
+  expect(bus.revive(d[0].event_id, "inbox")?) == true
+  expect(bus.revive(d[0].event_id, "inbox")?) == false
+  expect(bus.deliver_due()?) == 1
+  expect(bodies(st)?) == ["tasks: one", "tasks: two", "tasks: three"]
+  st.close()?
+}
+
+test "two buses on one file deliver each event once while tasks publish" uses clock, fs, net.dial, log {
+  let dir = temp(os.fs, os.clock, "two")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let stop = Atomic.new(false)
+  let errs: Mutex[List[Str]] = Mutex.new([])
+  let st = store.open(os.net, os.fs, os.clock, "${dir}/a.db")?
+  let rt: ambient.Ambient[(net.dial, fs, clock, log)] = ambient.new_ambient_with()
+  let bus = new_bus(rt, st)?
+  let _ = rt.mount(tasks_plugin(st, bus))?
+  let _ = rt.mount(inbox_plugin(st, bus, Mutex.new("")))?
+  let st2 = store.open(os.net, os.fs, os.clock, "${dir}/a.db")?
+  let rt2: ambient.Ambient[(net.dial, fs, clock, log)] = ambient.new_ambient_with()
+  let bus2 = new_bus(rt2, st2)?
+  let _ = rt2.mount(inbox_plugin(st2, bus2, Mutex.new("")))?
+  scope sc {
+    for b in [bus, bus2] {
+      sc.spawn(fn() { b.run(stop, fn(e: Str) { errs.with(fn(var l: List[Str]) {
+        l.push(e)
+        0
+      }) }, 20ms) })
+    }
+    scope pubs {
+      for i in 0..4 {
+        pubs.spawn(fn() {
+          for j in 0..25 {
+            match add(rt, "${i}.${j}") {
+              Ok(_) => {}
+              Err(e) => { errs.with(fn(var l: List[Str]) {
+                l.push(e)
+                0
+              }) }
+            }
+          }
+        })
+      }
+    }
+    for _ in 0..500 {
+      if bodies(st)?.len() >= 100 { break }
+      os.clock.sleep(10ms)
+    }
+    os.clock.sleep(50ms)
+    stop.set(true)
+  }
+  expect(errs.with(fn(l: List[Str]) -> List[Str] { l })) == []
+  expect(bodies(st)?.len()) == 100
+  expect(st.query("SELECT DISTINCT event_id FROM inbox")?.len()) == 100
+  st.close()?
+  st2.close()?
+}

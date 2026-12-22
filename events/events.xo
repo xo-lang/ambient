@@ -1,0 +1,309 @@
+// Durable events: published in the transaction that makes the change, kept in
+// the database until every subscriber has handled them, and retried.
+//
+// A handler gets the transaction that also records the event as handled, so
+// its database changes happen exactly once. Anything else it does (a request, a
+// file) can happen again after a crash or an error.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/store
+use std/json
+use std/sql
+use std/task
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE ambient_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  topic TEXT NOT NULL,
+  source TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  at_ms INTEGER NOT NULL
+);
+CREATE INDEX ambient_events_topic ON ambient_events (topic, id);
+CREATE TABLE ambient_subscribers (
+  name TEXT NOT NULL,
+  topic TEXT NOT NULL,
+  after_id INTEGER NOT NULL,
+  PRIMARY KEY (name, topic)
+);
+CREATE TABLE ambient_deliveries (
+  event_id INTEGER NOT NULL REFERENCES ambient_events (id) ON DELETE CASCADE,
+  subscriber TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('done', 'retry', 'dead')),
+  attempts INTEGER NOT NULL,
+  next_ms INTEGER NOT NULL,
+  error TEXT NOT NULL,
+  PRIMARY KEY (event_id, subscriber)
+);
+"""
+
+/// How many events one pass takes for each subscription.
+const BATCH = 100
+
+pub struct Event {
+  pub id: Int
+  pub topic: Str
+  /// The plugin that published it.
+  pub source: Str
+  pub payload: json.Value
+  pub at_ms: Int
+}
+
+/// An event a subscriber gave up on.
+pub struct Dead {
+  pub event_id: Int
+  pub topic: Str
+  pub subscriber: Str
+  pub attempts: Int
+  pub error: Str
+} derive Json
+
+struct Sub[fx: Effects] {
+  id: Int
+  ctx: ambient.Context[fx]
+  name: Str
+  topic: Str
+  handler: fn(sql.Tx[fs], Event) -> () ! Str uses (sync, fx)
+}
+
+pub struct Bus[fx: Effects] {
+  store: store.Store
+  subs: Mutex[List[Sub[fx]]]
+  next_id: Atomic[Int]
+  max_attempts: Int
+  retry_base: Duration
+}
+
+/// A bus over `st` for the plugins of `_rt` (which fixes the effects their
+/// handlers may perform), creating its tables. An event whose handler fails is tried
+/// again after `retry_base`, then twice that, and so on up to an hour, and is
+/// dead after `max_attempts`.
+pub fn new_bus[fx: Effects](_rt: ambient.Ambient[fx], st: store.Store, max_attempts: Int = 10, retry_base: Duration = 1s) -> Bus[fx] ! Str uses (net.dial, fs, clock, log) {
+  st.migrate("ambient", [("00001_events.sql", SCHEMA)])?
+  Ok(Bus{store: st, subs: Mutex.new([]), next_id: Atomic.new(0), max_attempts: max_attempts, retry_base: retry_base})
+}
+
+/// Publishes an event from the plugin of `ctx` as part of `tx`: it exists only
+/// if `tx` commits. The plugin's contract must list `topic` in `emits`.
+pub fn (b: Bus[fx]) publish(ctx: ambient.Context[fx], tx: sql.Tx[fs], topic: Str, payload: json.Value) -> Int ! Str uses (net.dial, fs, clock, sync) {
+  ctx.permit("emit", topic)?
+  let row = tx.query_one("INSERT INTO ambient_events (topic, source, payload, at_ms) VALUES (?, ?, ?, ?) RETURNING id", [
+    sql.str(topic),
+    sql.str(ctx.name()),
+    sql.str(payload.encode()),
+    sql.int(b.store.now_ms()),
+  ]) ?? e => return Err("events: publish ${topic}: ${e}")
+  row.int("id").map_err(fn(e) { "events: publish ${topic}: ${e}" })
+}
+
+/// Subscribes the plugin of `ctx` to `topic`, from the first time on: what is
+/// published while the plugin is not mounted waits for it. The first
+/// subscription starts with the next event. The plugin's contract must list
+/// `topic` in `listens`. Events that are retried arrive after later ones.
+pub fn (b: Bus[fx]) subscribe(
+  ctx: ambient.Context[fx],
+  topic: Str,
+  handler: fn(sql.Tx[fs], Event) -> () ! Str uses (sync, fx),
+) -> () ! Str uses (net.dial, fs, sync) {
+  ctx.permit("listen to", topic)?
+  let name = ctx.name()
+  b.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let _ = tx.exec(
+      "INSERT INTO ambient_subscribers (name, topic, after_id) SELECT ?1, ?2, coalesce(max(id), 0) FROM ambient_events WHERE true ON CONFLICT DO NOTHING",
+      [sql.str(name), sql.str(topic)],
+    ) ?? e => return Err("events: subscribe ${name} to ${topic}: ${e}")
+    Ok(())
+  })?
+  let id = b.next_id.add(1)
+  let sub: Sub[fx] = Sub{id: id, ctx: ctx, name: name, topic: topic, handler: handler}
+  let taken = b.subs.with(fn(var l: List[Sub[fx]]) -> Bool {
+    if l.any(fn(x) { x.name == name && x.topic == topic }) { return true }
+    l.push(sub)
+    false
+  })
+  if taken { return Err("events: '${name}' already listens to '${topic}'") }
+  let _ = ctx.effect("durable:${topic}", fn() {
+    // xo:allow XO0804 removes only this subscription, by its own id
+    b.subs.with(fn(var l: List[Sub[fx]]) {
+      l = l.filter(fn(x) { x.id != id })
+      0
+    })
+  })
+  Ok(())
+}
+
+/// Ends a subscription for good, so its events no longer wait for it. For a
+/// plugin that will not come back.
+pub fn (b: Bus[fx]) forget(name: Str, topic: Str) -> () ! Str uses (net.dial, fs, sync) {
+  b.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let n = [sql.str(name), sql.str(topic)]
+    let _ = tx.exec("DELETE FROM ambient_deliveries WHERE subscriber = ?1 AND event_id IN (SELECT id FROM ambient_events WHERE topic = ?2)", n) ?? e => return Err("events: forget: ${e}")
+    let _ = tx.exec("DELETE FROM ambient_subscribers WHERE name = ?1 AND topic = ?2", n) ?? e => return Err("events: forget: ${e}")
+    Ok(())
+  })
+}
+
+fn read_event(r: sql.Row) -> Event ! sql.SqlErr {
+  let text = r.str("payload")?
+  Ok(Event{
+    id: r.int("id")?,
+    topic: r.str("topic")?,
+    source: r.str("source")?,
+    payload: json.parse_value(text) ?? _ => json.Value.Str(text),
+    at_ms: r.int("at_ms")?,
+  })
+}
+
+/// The events `s` still has to handle: new ones, and failed ones that are due.
+const DUE = """
+SELECT e.id, e.topic, e.source, e.payload, e.at_ms FROM ambient_events e
+JOIN ambient_subscribers s ON s.name = ?1 AND s.topic = ?2
+LEFT JOIN ambient_deliveries d ON d.event_id = e.id AND d.subscriber = ?1
+WHERE e.topic = ?2 AND ((d.state IS NULL AND e.id > s.after_id) OR (d.state = 'retry' AND d.next_ms <= ?3))
+"""
+
+/// Delivers what is due to the mounted subscribers, and returns how many events
+/// were handled. A failure is recorded and never stops the others.
+pub fn (b: Bus[fx]) deliver_due() -> Int ! Str uses (net.dial, fs, clock, sync, fx) {
+  var n = 0
+  for s in b.subs.with(fn(l: List[Sub[fx]]) -> List[Sub[fx]] { l }) {
+    let rows = b.store.query("${DUE} ORDER BY e.id LIMIT ${BATCH}", [sql.str(s.name), sql.str(s.topic), sql.int(b.store.now_ms())])?
+    if rows.is_empty() { continue }
+    for r in rows {
+      let ev = read_event(r) ?? e => return Err("events: read: ${e}")
+      // None: the plugin is being retired; its events wait for its return.
+      match s.ctx.run(fn() -> Result[Bool, Str] { b.deliver(s, ev) }) {
+        Some(res) => if res? { n = n + 1 }
+        None => break
+      }
+    }
+    b.advance(s)?
+  }
+  Ok(n)
+}
+
+fn (b: Bus[fx]) deliver(s: Sub[fx], ev: Event) -> Bool ! Str uses (net.dial, fs, clock, sync, fx) {
+  let who = [sql.str(s.name), sql.str(s.topic), sql.int(b.store.now_ms()), sql.int(ev.id)]
+  // Still due? Another process on the same file may have handled it.
+  let done = b.store.tx(fn(tx: sql.Tx[fs]) -> Bool ! Str {
+    let still = tx.query("${DUE} AND e.id = ?4", who) ?? e => return Err("events: ${e}")
+    if still.is_empty() { return Ok(false) }
+    match task.isolate(fn() -> () ! Str { (s.handler)(tx, ev) }) {
+      Ok(_) => {}
+      Err(task.Isolated.Failed(e)) => return Err(e)
+      Err(task.Isolated.Faulted(f)) => return Err("fault: ${f.msg} at ${f.location}")
+    }
+    let _ = tx.exec(
+      "INSERT INTO ambient_deliveries (event_id, subscriber, state, attempts, next_ms, error) VALUES (?1, ?2, 'done', 1, 0, '') ON CONFLICT DO UPDATE SET state = 'done', attempts = attempts + 1, error = ''",
+      [sql.int(ev.id), sql.str(s.name)],
+    ) ?? e => return Err("events: ${e}")
+    Ok(true)
+  })
+  match done {
+    Ok(d) => Ok(d)
+    Err(why) => {
+      b.record_failure(s, ev, why)?
+      Ok(false)
+    }
+  }
+}
+
+fn (b: Bus[fx]) record_failure(s: Sub[fx], ev: Event, why: Str) -> () ! Str uses (net.dial, fs, clock, sync) {
+  let now = b.store.now_ms()
+  b.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let key = [sql.int(ev.id), sql.str(s.name)]
+    let old = tx.query("SELECT attempts, state FROM ambient_deliveries WHERE event_id = ? AND subscriber = ?", key) ?? e => return Err("events: ${e}")
+    var tries = 1
+    if !old.is_empty() {
+      // Another process handled it between this one's attempt and now.
+      if (old[0].str("state") ?? _ => "") == "done" { return Ok(()) }
+      tries = (old[0].int("attempts") ?? e => return Err("events: ${e}")) + 1
+    }
+    let state = if tries >= b.max_attempts { "dead" } else { "retry" }
+    let _ = tx.exec(
+      "INSERT INTO ambient_deliveries (event_id, subscriber, state, attempts, next_ms, error) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO UPDATE SET state = ?3, attempts = ?4, next_ms = ?5, error = ?6",
+      [key[0], key[1], sql.str(state), sql.int(tries), sql.int(now + retry_wait_ms(b.retry_base, tries)), sql.str(why)],
+    ) ?? e => return Err("events: ${e}")
+    Ok(())
+  })
+}
+
+/// How long to wait after failure number `tries`: `base` doubled each time, at
+/// most an hour.
+fn retry_wait_ms(base: Duration, tries: Int) -> Int {
+  var ms = base.millis()
+  for _ in 1..tries {
+    ms = ms * 2
+    if ms >= 3_600_000 { return 3_600_000 }
+  }
+  ms
+}
+
+/// Moves the subscription past the events it finished in a row, and drops
+/// their 'done' rows, so a pass looks only at what is new.
+fn (b: Bus[fx]) advance(s: Sub[fx]) -> () ! Str uses (net.dial, fs, sync) {
+  let who = [sql.str(s.name), sql.str(s.topic)]
+  b.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let _ = tx.exec("""
+UPDATE ambient_subscribers SET after_id = coalesce(
+  (SELECT min(e.id) - 1 FROM ambient_events e LEFT JOIN ambient_deliveries d ON d.event_id = e.id AND d.subscriber = ?1
+   WHERE e.topic = ?2 AND e.id > after_id AND d.state IS NULL),
+  (SELECT max(id) FROM ambient_events WHERE topic = ?2), after_id)
+WHERE name = ?1 AND topic = ?2""", who) ?? e => return Err("events: advance: ${e}")
+    let _ = tx.exec("""
+DELETE FROM ambient_deliveries WHERE subscriber = ?1 AND state = 'done'
+  AND event_id <= (SELECT after_id FROM ambient_subscribers WHERE name = ?1 AND topic = ?2)
+  AND event_id IN (SELECT id FROM ambient_events WHERE topic = ?2)""", who) ?? e => return Err("events: advance: ${e}")
+    Ok(())
+  })
+}
+
+/// Delivers events until `stop` is set: at once after a commit, and at least
+/// every `every` for retries and other processes' events. `on_error` gets a
+/// database error; delivery goes on.
+pub fn (b: Bus[fx]) run(stop: Atomic[Bool], on_error: fn(Str) uses (sync, fx), every: Duration = 250ms) uses (net.dial, fs, clock, sync, fx) {
+  while !stop.get() {
+    let n = b.deliver_due() ?? e => {
+      on_error(e)
+      0
+    }
+    if n == 0 { b.store.wait_for_commit(every) }
+  }
+}
+
+/// Events a subscriber gave up on, oldest first.
+pub fn (b: Bus[fx]) dead() -> List[Dead] ! Str uses (net.dial, fs) {
+  var out: List[Dead] = []
+  for r in b.store.query("SELECT d.event_id, e.topic, d.subscriber, d.attempts, d.error FROM ambient_deliveries d JOIN ambient_events e ON e.id = d.event_id WHERE d.state = 'dead' ORDER BY d.event_id")? {
+    let bad = fn(e: sql.SqlErr) -> Str { "events: ${e}" }
+    out.push(Dead{
+      event_id: r.int("event_id").map_err(bad)?,
+      topic: r.str("topic").map_err(bad)?,
+      subscriber: r.str("subscriber").map_err(bad)?,
+      attempts: r.int("attempts").map_err(bad)?,
+      error: r.str("error").map_err(bad)?,
+    })
+  }
+  Ok(out)
+}
+
+/// Gives a dead event another full set of attempts. False when it is not dead.
+pub fn (b: Bus[fx]) revive(event_id: Int, subscriber: Str) -> Bool ! Str uses (net.dial, fs, sync) {
+  b.store.tx(fn(tx: sql.Tx[fs]) -> Bool ! Str {
+    let r = tx.query("UPDATE ambient_deliveries SET state = 'retry', attempts = 0, next_ms = 0 WHERE event_id = ? AND subscriber = ? AND state = 'dead' RETURNING event_id", [sql.int(event_id), sql.str(subscriber)]) ?? e => return Err("events: revive: ${e}")
+    Ok(!r.is_empty())
+  })
+}
+
+/// Deletes events published before `before_ms` that every subscriber handled.
+/// Failed and dead ones stay. Returns how many went.
+pub fn (b: Bus[fx]) prune(before_ms: Int) -> Int ! Str uses (net.dial, fs, sync) {
+  b.store.tx(fn(tx: sql.Tx[fs]) -> Int ! Str {
+    let gone = tx.query("""
+DELETE FROM ambient_events WHERE at_ms < ?1
+  AND NOT EXISTS (SELECT 1 FROM ambient_subscribers s WHERE s.topic = ambient_events.topic AND s.after_id < ambient_events.id)
+  AND NOT EXISTS (SELECT 1 FROM ambient_deliveries d WHERE d.event_id = ambient_events.id AND d.state <> 'done')
+RETURNING id""", [sql.int(before_ms)]) ?? e => return Err("events: prune: ${e}")
+    Ok(gone.len())
+  })
+}

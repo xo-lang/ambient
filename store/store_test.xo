@@ -1,0 +1,55 @@
+use std/sql
+
+fn temp(files: Fs, clock_: Clock[clock], name: Str) -> Str ! uses (clock, fs) {
+  let dir = "/tmp/xo_ambient_${name}_${clock_.now().unix_nanos()}"
+  files.create_dir_all(dir)?
+  dir
+}
+
+const ONE = "-- +goose Up\nCREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n"
+
+test "migrations run once per plugin and stay inside its names" uses clock, fs, net.dial, log {
+  let dir = temp(os.fs, os.clock, "store")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let st = open(os.net, os.fs, os.clock, "${dir}/a.db")?
+  st.migrate("tasks", [("00001_a.sql", ONE)])?
+  st.migrate("tasks", [("00001_a.sql", ONE), ("00002_b.sql", "-- +goose Up\nCREATE TABLE IF NOT EXISTS tasks_log (n INTEGER);\n")])?
+  // Version 1 of another plugin is its own.
+  st.migrate("notes", [("00001_a.sql", "-- +goose Up\nCREATE TABLE notes (n INTEGER);\n")])?
+  expect(st.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('tasks', 'tasks_log', 'notes')")?.len()) == 3
+  for bad in ["CREATE TABLE tasks (n)", "create table if not exists \"other\"(n)", "CREATE VIRTUAL TABLE other USING fts5(x)", "CREATE TABLE notesx (n)"] {
+    expect((bad, st.migrate("notes", [("00002_x.sql", "-- +goose Up\n${bad};\n")]).is_err())) == (bad, true)
+  }
+  expect(st.migrate("No Good", []).is_err()) == true
+  st.close()?
+}
+
+test "a transaction is all or nothing" uses clock, fs, net.dial, log {
+  let dir = temp(os.fs, os.clock, "tx")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let st = open(os.net, os.fs, os.clock, "${dir}/a.db")?
+  st.migrate("tasks", [("00001_a.sql", ONE)])?
+  let add = fn(tx: sql.Tx[fs], t: Str) -> () ! Str uses net.dial, fs {
+    let _ = tx.exec("INSERT INTO tasks (title) VALUES (?)", [sql.str(t)]) ?? e => return Err("${e}")
+    Ok(())
+  }
+  st.tx(fn(tx: sql.Tx[fs]) -> () ! Str { add(tx, "kept") })?
+  let r = st.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    add(tx, "undone")?
+    Err("changed my mind")
+  })
+  expect(r) == Err("changed my mind")
+  let many = Atomic.new(0)
+  scope sc {
+    for i in 0..8 {
+      sc.spawn(fn() {
+        for j in 0..10 {
+          if st.tx(fn(tx: sql.Tx[fs]) -> () ! Str { add(tx, "${i}.${j}") }).is_ok() { let _ = many.add(1) }
+        }
+      })
+    }
+  }
+  expect(many.get()) == 80
+  expect(st.query("SELECT id FROM tasks")?.len()) == 81
+  st.close()?
+}

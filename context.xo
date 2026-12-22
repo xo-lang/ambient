@@ -652,7 +652,7 @@ pub fn (ctx: Context[fx]) permit(verb: Str, name: Str) -> () ! Str uses sync {
 
 /// Run `f` as one of the plugin's handlers, so `retire_plugin` waits for it.
 /// None, without running it, when the plugin is being retired or is gone.
-pub fn (ctx: Context[fx]) run[T](f: fn() -> T uses (sync, fx)) -> T? uses (sync, fx) {
+pub fn (ctx: Context[fx]) run[T, e: Effects](f: fn() -> T uses e) -> T? uses (sync, e) {
   let busy = ctx.rt.start(ctx.plugin_id) ?? return None
   defer { let _ = busy.add(-1) }
   Some(f())

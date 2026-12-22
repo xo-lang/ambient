@@ -1,0 +1,106 @@
+// One SQLite file shared by an application's plugins: each plugin migrates its
+// own tables, and a change is one transaction.
+use std/migrate
+use std/sql
+use std/sqlite
+
+pub struct Store {
+  db: sql.Db[fs]
+  clock: Clock[clock]
+  /// One token whenever a transaction commits (`wait_for_commit`).
+  committed: Chan[Int]
+}
+
+/// Opens (or creates) the database file at `path`: WAL, foreign keys on, writers
+/// wait up to 5 s for each other. A transaction takes the write lock when it
+/// begins, so it never fails halfway for another writer.
+pub fn open(net: Net, fs_: Fs, clock_: Clock[clock], path: Str) -> Store ! Str uses (net.dial, fs) {
+  if path == "" || path.contains("?") || path.contains("%") { return Err("store: bad database path '${path}'") }
+  let dsn = "file:${path}?_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=5000&_foreign_keys=1&_txlock=immediate"
+  let db = sql.open_driver(net, sqlite.driver(fs_), dsn, max_open: 4) ?? e => return Err("store: open ${path}: ${e}")
+  Ok(Store{db: db, clock: clock_, committed: Chan.new(1)})
+}
+
+pub fn (s: Store) close() -> () ! Str uses (net.dial, fs) {
+  s.db.close().map_err(fn(e) { "store: close: ${e}" })
+}
+
+fn is_name(s: Str) -> Bool {
+  if s == "" { return false }
+  for c in s.runes() {
+    if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false }
+  }
+  true
+}
+
+/// The tables `sql_text` creates, lowercased.
+fn created_tables(sql_text: Str) -> List[Str] {
+  var out: List[Str] = []
+  let words = sql_text.to_lower().replace("(", " ( ").replace(";", " ; ").fields()
+  var i = 0
+  while i < words.len() {
+    if words[i] == "create" {
+      var j = i + 1
+      if j < words.len() && words[j] == "virtual" { j = j + 1 }
+      if j < words.len() && words[j] == "table" {
+        j = j + 1
+        if j + 2 < words.len() && words[j] == "if" { j = j + 3 }
+        if j < words.len() { out.push(words[j].replace("\"", "").replace("`", "").replace("[", "").replace("]", "")) }
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// Applies `owner`'s migrations that have not run, in order. Each is
+/// `(NAME, SQL)` with a goose file name (`00001_start.sql`) and text
+/// (`-- +goose Up`). `owner` is a plugin name, and every table must be `OWNER`
+/// or start with `OWNER_`, so two plugins cannot claim one table; versions are
+/// kept in `OWNER_migrations`.
+pub fn (s: Store) migrate(owner: Str, files: List[(Str, Str)]) -> () ! Str uses (net.dial, fs, clock, log) {
+  if !is_name(owner) { return Err("store: plugin name '${owner}' must be a-z, 0-9 and _ to own tables") }
+  var ms: List[migrate.Migration] = []
+  for (name, text) in files {
+    for t in created_tables(text) {
+      if t != owner && !t.starts_with("${owner}_") { return Err("store: ${name}: table '${t}' is not '${owner}' or '${owner}_...'") }
+    }
+    ms.push(migrate.parse(name, text) ?? e => return Err("store: ${owner}: ${e}"))
+  }
+  let _ = migrate.up_list(s.db, ms, s.clock, table: "${owner}_migrations", dialect: migrate.Dialect.Sqlite) ?? e => return Err("store: ${owner}: ${e}")
+  Ok(())
+}
+
+/// Runs `f` in one transaction: committed when it returns Ok, undone when it
+/// returns Err or faults. Do not open another inside `f`: it would wait for
+/// this one.
+pub fn (s: Store) tx[T, e: Effects](f: fn(sql.Tx[fs]) -> T ! Str uses e) -> T ! Str uses (net.dial, fs, sync, e) {
+  let t = s.db.begin() ?? e => return Err("store: begin: ${e}")
+  var open_ = true
+  defer {
+    if open_ { let _ = t.rollback().ignore_err("the change failed; its own error is returned") }
+  }
+  let out = f(t)?
+  t.commit() ?? e => return Err("store: commit: ${e}")
+  open_ = false
+  let _ = s.committed.try_send(1)
+  Ok(out)
+}
+
+/// Rows of a query outside a transaction.
+pub fn (s: Store) query(q: Str, args: List[sql.SqlValue] = []) -> List[sql.Row] ! Str uses (net.dial, fs) {
+  s.db.query(q, args).map_err(fn(e) { "store: ${e}" })
+}
+
+/// Waits until a transaction of this Store commits, at most `within`. One
+/// waiter at a time.
+pub fn (s: Store) wait_for_commit(within: Duration) uses (clock, sync) {
+  select {
+    _ = s.committed.recv() => {}
+    after within => {}
+  }
+}
+
+pub fn (s: Store) now_ms() -> Int uses clock {
+  s.clock.now().unix_millis()
+}

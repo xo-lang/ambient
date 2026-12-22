@@ -5,7 +5,10 @@ Last verified: 2026-12-22 (xo 0.63.2, darwin/arm64)
 ```sh
 XO_WARNINGS=all xo check ./...
 xo test --real ./...
+scripts/crash_test.sh        # kills a real process 40 times; about 10 s
 ```
+
+`./...` leaves out `testdata/`; the crash test builds `testdata/crash`.
 
 ## Against Hxo, without a release
 
