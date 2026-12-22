@@ -86,7 +86,7 @@ test "a stdio plugin mounts on a runtime that does I/O and calls a SQLite servic
     let handle = mount_stdio_bridge(rt, cfg, manifest, req_ch)?
     expect(manifest.services.is_empty()) == false
     // What a plugin's own `ambient/call_service` request runs.
-    let _ = stdio_host_request(rt, "ambient/call_service", jobj([("name", jstr("notes:add")), ("input", jobj([("body", jstr("x"))]))]))?
+    let _ = stdio_host_request(rt, 0, "ambient/call_service", jobj([("name", jstr("notes:add")), ("input", jobj([("body", jstr("x"))]))]))?
     expect(rt.call_service("notes:count", jobj([]))?) == jint(1)
     rt.dispose_plugin(handle.plugin_id)
   }

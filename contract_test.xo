@@ -1,0 +1,251 @@
+// Plugin contracts and permissions (knowledgebase/designs/plugin-contracts.md).
+use std/json
+
+fn title_in() -> Shape { Shape.Fields(fields: [("title", "str"), ("note", "str?")]) }
+
+fn tasks_contract() -> PluginContract {
+  PluginContract{
+    provides: [
+      ServiceContract{name: "tasks:add", input: title_in(), output: Shape.Fields(fields: [("id", "int"), ("by", "str")])},
+      ServiceContract{name: "tasks:drop"},
+    ],
+    emits: ["tasks:added"],
+  }
+}
+
+fn tasks_plugin() -> PluginSpec[sync] {
+  PluginSpec{
+    name: "tasks",
+    contract: Some(tasks_contract()),
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn_from("tasks:add", fn(who: Caller, inp: json.Value) -> json.Value ! Str uses sync {
+        ctx.emit("tasks:added", inp)
+        Ok(jobj([("id", jint(1)), ("by", jstr(who.plugin))]))
+      })
+      let _ = ctx.provide_fn("tasks:drop", fn(_i: json.Value) -> json.Value ! Str { Ok(jbool(true)) })
+      Ok(())
+    },
+  }
+}
+
+/// A plugin that calls `target` when asked through `NAME:go`.
+fn caller_plugin(name: Str, calls: List[ServiceContract], target: Str) -> PluginSpec[sync] {
+  PluginSpec{
+    name: name,
+    contract: Some(PluginContract{provides: [ServiceContract{name: "${name}:go"}], calls: calls}),
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("${name}:go", fn(inp: json.Value) -> json.Value ! Str uses sync { ctx.call_service(target, inp) })
+      Ok(())
+    },
+  }
+}
+
+fn state_of(rt: Ambient[sync], name: Str) -> (Str, Str) uses sync {
+  for p in rt.status() {
+    if p.name == name { return (p.state, p.last_error) }
+  }
+  ("absent", "")
+}
+
+fn err_of[T](r: Result[T, Str]) -> Str {
+  match r {
+    Ok(_) => "no error"
+    Err(e) => e
+  }
+}
+
+test "a declared call works and the provider learns who called" {
+  let rt = new_ambient()
+  let _ = rt.mount(tasks_plugin())?
+  let _ = rt.mount(caller_plugin("inbox", [ServiceContract{name: "tasks:add", input: title_in(), output: Shape.Fields(fields: [("id", "int")])}], "tasks:add"))?
+  expect(rt.call_service("inbox:go", jobj([("title", jstr("a"))]))?) == jobj([("id", jint(1)), ("by", jstr("inbox"))])
+  // The host is not a plugin.
+  expect(get_str(rt.call_service("tasks:add", jobj([("title", jstr("a"))]))?, "by")) == ""
+}
+
+test "an undeclared call is refused, naming both plugins, and shows in status" {
+  let rt = new_ambient()
+  let _ = rt.mount(tasks_plugin())?
+  let _ = rt.mount(caller_plugin("inbox", [ServiceContract{name: "tasks:add"}], "tasks:drop"))?
+  let want = "plugin 'inbox' may not call 'tasks:drop' of 'tasks': its contract does not list it"
+  expect(err_of(rt.call_service("inbox:go", jobj([])))) == want
+  expect(state_of(rt, "inbox")) == ("active", want)
+}
+
+test "a contract mismatch fails at mount, whichever side comes second" {
+  let bad_in = [ServiceContract{name: "tasks:add", input: Shape.Fields(fields: [("name", "str")])}]
+  let bad_out = [ServiceContract{name: "tasks:add", output: Shape.Fields(fields: [("id", "str")])}]
+  let rt = new_ambient()
+  let _ = rt.mount(tasks_plugin())?
+  expect(err_of(rt.mount(caller_plugin("a", bad_in, "tasks:add")))) == "contract mismatch: 'a' calls 'tasks:add' of 'tasks': input: field 'title' is missing"
+  expect(err_of(rt.mount(caller_plugin("b", bad_out, "tasks:add")))) == "contract mismatch: 'b' calls 'tasks:add' of 'tasks': output: field 'id' is int, want str"
+  expect(rt.call_service("a:go", jobj([])).is_err()) == true
+
+  let rt2 = new_ambient()
+  let _ = rt2.mount(caller_plugin("a", bad_in, "tasks:add"))?
+  expect(err_of(rt2.mount(tasks_plugin()))) == "contract mismatch: 'a' calls 'tasks:add' of 'tasks': input: field 'title' is missing"
+  expect(state_of(rt2, "a").0) == "active"
+}
+
+test "input is checked on each call" {
+  let rt = new_ambient()
+  let _ = rt.mount(tasks_plugin())?
+  let _ = rt.mount(caller_plugin("inbox", [ServiceContract{name: "tasks:add"}], "tasks:add"))?
+  expect(err_of(rt.call_service("inbox:go", jobj([("title", jint(3))])))) == "bad input for 'tasks:add' from 'inbox': field 'title': want str, got int"
+  expect(err_of(rt.call_service("tasks:add", jobj([])))) == "bad input for 'tasks:add': field 'title' is required"
+}
+
+test "going beyond the contract in apply fails the mount and leaves nothing behind" {
+  let heard = Atomic.new(0)
+  for (what, body) in [
+    ("provide 'x:y'", fn(ctx: Context[sync]) uses sync { let _ = ctx.provide("x:y", jint(1)) }),
+    ("listen to 'x:e'", fn(ctx: Context[sync]) uses sync { let _ = ctx.on("x:e", fn(_v: json.Value) { let _ = heard.add(1) }) }),
+    ("intercept 'x:h'", fn(ctx: Context[sync]) uses sync { let _ = ctx.intercept("x:h", 1, fn(v: json.Value) -> json.Value ! Str { Ok(v) }) }),
+    ("emit 'x:e'", fn(ctx: Context[sync]) uses sync { ctx.emit("x:e", jint(1)) }),
+    ("call 'ok:v'", fn(ctx: Context[sync]) uses sync { let _ = ctx.get_service("ok:v") }),
+  ] {
+    let rt = new_ambient()
+    let got = rt.mount(PluginSpec{
+      name: "p",
+      contract: Some(PluginContract{provides: [ServiceContract{name: "ok:*"}]}),
+      apply: fn(ctx: Context) -> () ! Str uses sync {
+        let _ = ctx.provide("ok:v", jint(1))
+        body(ctx)
+        Ok(())
+      },
+    })
+    expect(err_of(got).starts_with("plugin 'p' may not ${what}")) == true
+    expect(state_of(rt, "p").0) == "failed"
+    expect(rt.active_services()) == []
+    rt.emit("x:e", jint(1))
+  }
+  expect(heard.get()) == 0
+}
+
+test "a declared service must be provided, and types must be known" {
+  let rt = new_ambient()
+  let empty = fn(_c: Context[sync]) -> () ! Str { Ok(()) }
+  expect(err_of(rt.mount(PluginSpec{name: "p", contract: Some(PluginContract{provides: [ServiceContract{name: "a"}]}), apply: empty}))) == "plugin 'p' declares 'a' but does not provide it"
+  expect(err_of(rt.mount(PluginSpec{name: "p", contract: Some(PluginContract{calls: [ServiceContract{name: "a", input: Shape.One(kind: "string")}]}), apply: empty}))) == "plugin 'p': contract of 'a': unknown type 'string'"
+}
+
+test "a child plugin cannot escape its parent's contract" {
+  let quiet = fn(_c: Context[sync]) -> () ! Str { Ok(()) }
+  for (child, want) in [
+    (None, "plugin 'child' needs a contract: its parent 'parent' has one"),
+    (Some(PluginContract{calls: [ServiceContract{name: "tasks:drop"}]}), "plugin 'child' asks for more than its parent 'parent' may do: call 'tasks:drop'"),
+    (Some(PluginContract{calls: [ServiceContract{name: "tasks:*"}]}), "plugin 'child' asks for more than its parent 'parent' may do: call 'tasks:*'"),
+    (Some(PluginContract{calls: [ServiceContract{name: "tasks:add"}]}), "no error"),
+  ] {
+    let rt = new_ambient()
+    let said = Mutex.new("")
+    let _ = rt.mount(PluginSpec{
+      name: "parent",
+      contract: Some(PluginContract{calls: [ServiceContract{name: "tasks:add"}]}),
+      apply: fn(ctx: Context) -> () ! Str uses sync {
+        let e = err_of(ctx.fork(PluginSpec{name: "child", contract: child, apply: quiet}))
+        said.with(fn(var s: Str) {
+          s = e
+          0
+        })
+        Ok(())
+      },
+    })?
+    expect(said.with(fn(s: Str) -> Str { s })) == want
+  }
+}
+
+test "the contract holds after reconfigure and rollback" {
+  let rt = new_ambient()
+  let _ = rt.mount(tasks_plugin())?
+  let pid = rt.mount(caller_plugin("inbox", [ServiceContract{name: "tasks:add"}], "tasks:drop"))?
+  rt.reconfigure(pid, jobj([("n", jint(2))]))?
+  expect(rt.call_service("inbox:go", jobj([])).is_err()) == true
+}
+
+test "a plugin with no contract is not restricted" {
+  let rt = new_ambient()
+  let _ = rt.mount(tasks_plugin())?
+  let _ = rt.mount(PluginSpec{
+    name: "old",
+    apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("old:go", fn(i: json.Value) -> json.Value ! Str uses sync { ctx.call_service("tasks:drop", i) })
+      Ok(())
+    },
+  })?
+  expect(rt.call_service("old:go", jobj([]))?) == jbool(true)
+}
+
+test "shapes compare" {
+  let f = fn(a: List[(Str, Str)], b: List[(Str, Str)]) -> Str { shape_mismatch(Shape.Fields(fields: a), Shape.Fields(fields: b)) ?? "" }
+  expect(f([("a", "int")], [("a", "float")])) == ""
+  expect(f([("a", "float")], [("a", "int")])) == "field 'a' is float, want int"
+  expect(f([("a", "str?")], [("a", "str")])) == "field 'a' is optional, but it is required"
+  expect(f([("a", "str"), ("more", "int")], [("a", "str?"), ("b", "int?")])) == ""
+  expect(shape_mismatch(Shape.One(kind: "int"), Shape.Fields(fields: []))) == Some("one is an object, the other a single value")
+  expect(shape_error(Shape.One(kind: "bool"), jint(1))) == Some("want bool, got int")
+  expect(shape_error(Shape.Fields(fields: [("n", "float")]), jobj([("n", jint(1))]))) == None
+}
+
+/// A stdio plugin that provides `ext:go`, which calls `tasks:drop` on the host
+/// and answers with what the host said.
+fn ext_script(contract: Str) -> Str {
+  let head = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"ambient/manifest"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"services":[{"name":"ext:go"}]@CONTRACT@}}' ;;
+    *'"ambient/service"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      echo '{"jsonrpc":"2.0","id":"q","method":"ambient/call_service","params":{"name":"tasks:drop","input":{}}}'
+      IFS= read -r answer
+      case "$answer" in *'"error"'*) said=refused ;; *) said=allowed ;; esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":"%s"}\n' "$id" "$said" ;;
+    *'"ambient/shutdown"'*) exit 0 ;;
+  esac
+done
+"#
+  head.replace("@CONTRACT@", if contract == "" { "" } else { ",\"contract\":${contract}" })
+}
+
+test "a stdio plugin is held to its contract and its grant" uses clock, fs, proc {
+  let dir = "/tmp/xo_ambient_contract_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(dir)?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup contract test") }
+  let grant = PluginContract{provides: [ServiceContract{name: "ext:*"}], calls: [ServiceContract{name: "tasks:add"}]}
+  let drops = r#"{"provides":["ext:go"],"calls":["tasks:drop"]}"#
+  let adds = r#"{"provides":["ext:go"],"calls":[{"name":"tasks:add","input":{"title":"str"}}]}"#
+  let wrong = r#"{"provides":["ext:go"],"calls":[{"name":"tasks:add","input":{"title":"int"}}]}"#
+  for (i, contract, g, want) in [
+    (0, "", None, "allowed"),
+    (1, drops, None, "allowed"),
+    (2, adds, None, "refused"),
+    (3, adds, Some(grant), "refused"),
+    (4, "", Some(grant), "stdio plugin 'ext' has a grant but its manifest declares no contract"),
+    (5, drops, Some(grant), "stdio plugin 'ext' asks for more than it is granted: call 'tasks:drop'"),
+    (6, wrong, None, "contract mismatch: 'ext' calls 'tasks:add' of 'tasks': input: field 'title' is int, want str"),
+  ] {
+    let script = "${dir}/p${i}.sh"
+    os.fs.write(script, ext_script(contract).bytes())?
+    expect(os.proc.cmd("chmod", ["+x", script]).output()?.code) == 0
+    let rt = new_ambient()
+    let _ = rt.mount(tasks_plugin())?
+    let cfg = StdioPluginConfig{name: "ext", command: script, grant: g, timeout_ms: 5000}
+    let (child, manifest, req_ch) = start_stdio_plugin(os.proc, os.clock, cfg)?
+    // The scope ends only if a refused mount also stops the process.
+    scope sc {
+      sc.spawn(fn() { run_stdio_plugin_actor(child, os.clock, req_ch, cfg.timeout_ms) })
+      let got = match mount_stdio_bridge(rt, cfg, manifest, req_ch) {
+        Ok(h) => {
+          let r = rt.call_service("ext:go", jobj([]))
+          rt.dispose_plugin(h.plugin_id)
+          match r {
+            Ok(v) => if v == jstr("allowed") { "allowed" } else { "refused" }
+            Err(e) => e
+          }
+        }
+        Err(e) => e
+      }
+      expect((i, got)) == (i, want)
+    }
+  }
+}

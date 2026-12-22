@@ -17,7 +17,7 @@ struct ServiceFnEntry[fx: Effects] {
   owner_plugin: Int
   name: Str
   priority: Int
-  handler: fn(json.Value) -> json.Value ! Str uses (sync, fx)
+  handler: fn(Caller, json.Value) -> json.Value ! Str uses (sync, fx)
 }
 
 struct EventEntry[fx: Effects] {
@@ -43,6 +43,8 @@ struct PluginNode[fx: Effects] {
   scope: EffectScope
   last_error: Str
   config_rev: Int
+  /// What the plugin tried beyond its contract since it last activated.
+  refused: List[Str]
 }
 
 struct RuntimeInner[fx: Effects] {
@@ -164,6 +166,28 @@ pub fn (rt: Ambient[fx]) mount(spec: PluginSpec[fx]) -> Int ! Str uses (sync, fx
 }
 
 fn (rt: Ambient[fx]) mount_under(parent_id: Int, spec: PluginSpec[fx]) -> Int ! Str uses (sync, fx) {
+  match spec.contract {
+    Some(c) => match contract_error(c) {
+      Some(e) => return Err("plugin '${spec.name}': ${e}")
+      None => {}
+    }
+    None => {}
+  }
+  let parent = rt.inner.with(fn(st: RuntimeInner[fx]) -> (Str, PluginContract)? {
+    let n = st.plugins.get(parent_id) ?? return None
+    let c = n.spec.contract ?? return None
+    Some((n.spec.name, c))
+  })
+  match parent {
+    Some((pname, pc)) => {
+      let c = spec.contract ?? return Err("plugin '${spec.name}' needs a contract: its parent '${pname}' has one")
+      let over = beyond_grant(c, pc)
+      if !over.is_empty() {
+        return Err("plugin '${spec.name}' asks for more than its parent '${pname}' may do: ${over.join(", ")}")
+      }
+    }
+    None => {}
+  }
   let pid = rt.next_id.add(1)
   let sc = new_effect_scope(pid, spec.name)
   let node = PluginNode{
@@ -174,6 +198,7 @@ fn (rt: Ambient[fx]) mount_under(parent_id: Int, spec: PluginSpec[fx]) -> Int ! 
     scope: sc,
     last_error: "",
     config_rev: 1,
+    refused: [],
   }
   let _ = rt.inner.with(fn(var st: RuntimeInner[fx]) -> Int {
     st.plugins.put(pid, node)
@@ -273,6 +298,7 @@ pub fn (rt: Ambient[fx]) reconfigure(pid: Int, new_config: json.Value) -> () ! S
           name: n0.spec.name,
           coeffects: n0.spec.coeffects,
           config: new_config,
+          contract: n0.spec.contract,
           apply: n0.spec.apply,
         }
         n.state = PluginState.Pending
@@ -304,6 +330,7 @@ pub fn (rt: Ambient[fx]) reconfigure(pid: Int, new_config: json.Value) -> () ! S
           name: n0.spec.name,
           coeffects: n0.spec.coeffects,
           config: old_cfg,
+          contract: n0.spec.contract,
           apply: n0.spec.apply,
         }
         n.state = match old_st {
@@ -415,6 +442,16 @@ pub fn (rt: Ambient[fx]) reconcile_coeffects() uses (sync, fx) {
               let ev = eval_coeffects(n0.spec.coeffects, counts, st.labels)
               if ev.satisfied {
                 var n = n0
+                n.refused = []
+                match contract_conflict_locked(st, n0) {
+                  Some(why) => {
+                    n.state = PluginState.Failed
+                    n.last_error = why
+                    st.plugins.put(pid, n)
+                    continue
+                  }
+                  None => {}
+                }
                 n.state = PluginState.Active
                 n.last_error = ""
                 st.plugins.put(pid, n)
@@ -435,7 +472,11 @@ pub fn (rt: Ambient[fx]) reconcile_coeffects() uses (sync, fx) {
           scope: sc,
           config: spec.config,
         }
-        match (spec.apply)(ctx) {
+        let applied = match (spec.apply)(ctx) {
+          Ok(_) => rt.contract_kept(pid)
+          Err(e) => Err(e)
+        }
+        match applied {
           Ok(_) => {}
           Err(msg) => {
             // Transactional rollback: unwind any effects registered before the error!
@@ -458,6 +499,89 @@ pub fn (rt: Ambient[fx]) reconcile_coeffects() uses (sync, fx) {
       }
       None => break
     }
+  }
+}
+
+/// Why plugin `n` cannot run beside the active plugins: a service it calls or
+/// provides whose shape does not fit the other side's contract.
+fn contract_conflict_locked[fx: Effects](st: RuntimeInner[fx], n: PluginNode[fx]) -> Str? {
+  let mine = n.spec.contract ?? return None
+  for pid in st.plugin_order {
+    let o = st.plugins.get(pid) ?? continue
+    if pid == n.id || !is_state_active(o.state) { continue }
+    let theirs = o.spec.contract ?? continue
+    for (user, calls, owner, provides) in [
+      (n.spec.name, mine.calls, o.spec.name, theirs.provides),
+      (o.spec.name, theirs.calls, n.spec.name, mine.provides),
+    ] {
+      for c in calls {
+        for p in provides {
+          if !name_matches(p.name, c.name) && !name_matches(c.name, p.name) { continue }
+          match call_mismatch(c, p) {
+            Some(why) => return Some("contract mismatch: '${user}' calls '${c.name}' of '${owner}': ${why}")
+            None => {}
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+/// After `apply`: an error when the plugin went beyond its contract or left
+/// out a service it declares (a `*` name is not checked).
+fn (rt: Ambient[fx]) contract_kept(pid: Int) -> () ! Str uses sync {
+  rt.inner.with(fn(st: RuntimeInner[fx]) -> () ! Str {
+    let n = st.plugins.get(pid) ?? return Ok(())
+    let c = n.spec.contract ?? return Ok(())
+    if !n.refused.is_empty() { return Err(n.refused[0]) }
+    let owned = services_owned_by_locked(st, pid)
+    for p in c.provides {
+      if !p.name.ends_with("*") && !owned.contains(p.name) {
+        return Err("plugin '${n.spec.name}' declares '${p.name}' but does not provide it")
+      }
+    }
+    Ok(())
+  })
+}
+
+/// Refuses, and records on the plugin, what its contract does not list: `verb`
+/// is `provide`, `call`, `emit`, `listen to` or `intercept`. The host (pid 0)
+/// and plugins with no contract may do anything. Returns the refusal, not an Err:
+/// a `Mutex.with` closure that returns Err undoes its writes, this record too.
+fn permit_locked[fx: Effects](var st: RuntimeInner[fx], pid: Int, verb: Str, name: Str) -> Str? {
+  let n0 = st.plugins.get(pid) ?? return None
+  let c = n0.spec.contract ?? return None
+  let ok = match verb {
+    "provide" => find_contract(c.provides, name).is_some()
+    "call" => find_contract(c.calls, name).is_some()
+    "emit" => any_matches(c.emits, name)
+    "listen to" => any_matches(c.listens, name)
+    _ => any_matches(c.intercepts, name)
+  }
+  if ok { return None }
+  var owner = ""
+  if verb == "call" {
+    for sf in st.service_fns {
+      if sf.name == name { owner = st.plugins.get(sf.owner_plugin).map(fn(p) { p.spec.name }) ?? "the host" }
+    }
+    for sv in st.service_values {
+      if sv.name == name && owner == "" { owner = st.plugins.get(sv.owner_plugin).map(fn(p) { p.spec.name }) ?? "the host" }
+    }
+  }
+  let msg = "plugin '${n0.spec.name}' may not ${verb} '${name}'${if owner != "" { " of '${owner}'" } else { "" }}: its contract does not list it"
+  var n = n0
+  n.last_error = msg
+  if n.refused.len() < 32 { n.refused.push(msg) }
+  st.plugins.put(pid, n)
+  Some(msg)
+}
+
+fn (rt: Ambient[fx]) permit(pid: Int, verb: Str, name: Str) -> () ! Str uses sync {
+  if pid == 0 { return Ok(()) }
+  match rt.inner.with(fn(var st: RuntimeInner[fx]) -> Str? { permit_locked(st, pid, verb, name) }) {
+    Some(why) => Err(why)
+    None => Ok(())
   }
 }
 
@@ -495,6 +619,7 @@ pub fn (ctx: Context[fx]) set_label(key: Str, value: Str) -> Int uses (sync, fx)
 /// Provide a named value service (higher `priority` or later mount shadows earlier
 /// providers). Automatically reverts when `ctx`'s scope unwinds.
 pub fn (ctx: Context[fx]) provide(name: Str, value: json.Value, priority: Int = 0) -> Int uses (sync, fx) {
+  if ctx.rt.permit(ctx.plugin_id, "provide", name).is_err() { return 0 }
   let sid = ctx.rt.next_id.add(1)
   let entry = ServiceValueEntry{
     id: sid,
@@ -531,6 +656,16 @@ pub fn (ctx: Context[fx]) provide_fn(
   handler: fn(json.Value) -> json.Value ! Str uses (sync, fx),
   priority: Int = 0,
 ) -> Int uses (sync, fx) {
+  ctx.provide_fn_from(name, fn(_who: Caller, v: json.Value) -> json.Value ! Str uses sync, fx { handler(v) }, priority)
+}
+
+/// `provide_fn` for a handler that is told which plugin is calling.
+pub fn (ctx: Context[fx]) provide_fn_from(
+  name: Str,
+  handler: fn(Caller, json.Value) -> json.Value ! Str uses (sync, fx),
+  priority: Int = 0,
+) -> Int uses (sync, fx) {
+  if ctx.rt.permit(ctx.plugin_id, "provide", name).is_err() { return 0 }
   let sid = ctx.rt.next_id.add(1)
   let entry: ServiceFnEntry[fx] = ServiceFnEntry{
     id: sid,
@@ -580,12 +715,20 @@ pub fn (rt: Ambient[fx]) get_service(name: Str) -> json.Value? uses sync {
 }
 
 pub fn (ctx: Context[fx]) get_service(name: Str) -> json.Value? uses sync {
+  if ctx.rt.permit(ctx.plugin_id, "call", name).is_err() { return None }
   ctx.rt.get_service(name)
 }
 
-/// Invoke the highest-priority active callable service by name (outside the runtime lock).
+/// Invoke the highest-priority active callable service by name (outside the
+/// runtime lock), as the host. The input is checked against the provider's
+/// contract.
 pub fn (rt: Ambient[fx]) call_service(name: Str, input: json.Value) -> json.Value ! Str uses (sync, fx) {
-  let h_opt = rt.inner.with(fn(st: RuntimeInner[fx]) -> (fn(json.Value) -> json.Value ! Str uses (sync, fx))? {
+  rt.call_service_as(0, name, input)
+}
+
+fn (rt: Ambient[fx]) call_service_as(pid: Int, name: Str, input: json.Value) -> json.Value ! Str uses (sync, fx) {
+  rt.permit(pid, "call", name)?
+  let (h, who, shape) = rt.inner.with(fn(st: RuntimeInner[fx]) -> (fn(Caller, json.Value) -> json.Value ! Str uses (sync, fx), Caller, Shape) ! Str {
     var best: ServiceFnEntry[fx]? = None
     for sf in st.service_fns {
       if sf.name != name {
@@ -596,23 +739,28 @@ pub fn (rt: Ambient[fx]) call_service(name: Str, input: json.Value) -> json.Valu
         Some(cur) => if sf.priority >= cur.priority { Some(sf) } else { Some(cur) }
       }
     }
-    match best {
-      Some(sf) => Some(sf.handler)
-      None => None
+    let sf = best ?? return Err("service not available: ${name}")
+    let who = Caller{plugin: st.plugins.get(pid).map(fn(p) { p.spec.name }) ?? "", plugin_id: pid}
+    let shape = match st.plugins.get(sf.owner_plugin).and_then(fn(p) { p.spec.contract }) {
+      Some(c) => find_contract(c.provides, name).map(fn(s) { s.input }) ?? Shape.Any
+      None => Shape.Any
     }
-  })
-  match h_opt {
-    Some(h) => h(input)
-    None => Err("service not available: ${name}")
+    Ok((sf.handler, who, shape))
+  })?
+  match shape_error(shape, input) {
+    Some(why) => return Err("bad input for '${name}'${if who.plugin != "" { " from '${who.plugin}'" } else { "" }}: ${why}")
+    None => {}
   }
+  h(who, input)
 }
 
 pub fn (ctx: Context[fx]) call_service(name: Str, input: json.Value) -> json.Value ! Str uses (sync, fx) {
-  ctx.rt.call_service(name, input)
+  ctx.rt.call_service_as(ctx.plugin_id, name, input)
 }
 
 /// Subscribe to a named runtime event. Automatically unsubscribes on scope unwind.
 pub fn (ctx: Context[fx]) on(event: Str, handler: fn(json.Value) uses (sync, fx)) -> Int uses sync {
+  if ctx.rt.permit(ctx.plugin_id, "listen to", event).is_err() { return 0 }
   let lid = ctx.rt.next_id.add(1)
   let entry: EventEntry[fx] = EventEntry{
     id: lid,
@@ -655,7 +803,7 @@ pub fn (rt: Ambient[fx]) emit(event: Str, payload: json.Value) uses (sync, fx) {
 }
 
 pub fn (ctx: Context[fx]) emit(event: Str, payload: json.Value) uses (sync, fx) {
-  ctx.rt.emit(event, payload)
+  if ctx.rt.permit(ctx.plugin_id, "emit", event).is_ok() { ctx.rt.emit(event, payload) }
 }
 
 /// Register a prioritized middleware interceptor on a named hook pipeline
@@ -665,6 +813,7 @@ pub fn (ctx: Context[fx]) intercept(
   priority: Int,
   mw: fn(json.Value) -> json.Value ! Str uses (sync, fx),
 ) -> Int uses sync {
+  if ctx.rt.permit(ctx.plugin_id, "intercept", hook).is_err() { return 0 }
   let iid = ctx.rt.next_id.add(1)
   let entry: InterceptorEntry[fx] = InterceptorEntry{
     id: iid,

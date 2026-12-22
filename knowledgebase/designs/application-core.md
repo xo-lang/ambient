@@ -19,8 +19,8 @@ carries none.
 | Part | Where | State |
 | --- | --- | --- |
 | Effects in handlers | core | prototyped, [runtime-effects.md](runtime-effects.md) |
-| Typed service contracts, checked at mount | core | not designed |
-| Caller identity, and what each plugin may call | core | not designed |
+| Typed service contracts, checked at mount | core | prototyped, [plugin-contracts.md](plugin-contracts.md) |
+| Caller identity, and what each plugin may call | core | prototyped, [plugin-contracts.md](plugin-contracts.md) |
 | Safe unmount: running calls finish first | core | not designed |
 | `store`: SQLite, migrations per plugin, transactions | package | not designed |
 | `events`: durable events, saved with the change, retried | package | not designed |

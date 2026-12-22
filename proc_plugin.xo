@@ -19,6 +19,9 @@ pub struct StdioPluginConfig {
   pub coeffects: CoeffectSpec = CoeffectSpec{}
   pub config: json.Value = json.Value.Object(fields: [])
   pub timeout_ms: Int = 20000
+  /// The most the plugin may do. With a grant, its manifest must declare a
+  /// contract inside it, or it does not mount.
+  pub grant: PluginContract? = None
 }
 
 /// Service entry declared by an external plugin manifest.
@@ -48,6 +51,8 @@ pub struct PluginManifest {
   pub hooks: List[ManifestHook]
   pub events: List[Str]
   pub meta: json.Value
+  /// The plugin's declared contract (`parse_contract`'s JSON), if any.
+  pub contract: json.Value? = None
 }
 
 /// Everything the stdio actor reacts to, on one channel: host calls from the
@@ -208,6 +213,7 @@ pub fn parse_plugin_manifest(v: json.Value) -> PluginManifest {
     hooks: hooks,
     events: events,
     meta: v.get("meta") ?? jobj([]),
+    contract: v.get("contract"),
   }
 }
 
@@ -442,17 +448,44 @@ pub fn start_stdio_plugin_for[fx: Effects](
   Ok((child, manifest, req_ch))
 }
 
-/// Answers a request a stdio plugin sends to the host.
-fn stdio_host_request[fx: Effects](rt: Ambient[fx], method: Str, params: json.Value) -> json.Value ! Str uses (sync, fx) {
+/// Answers a request a stdio plugin sends to the host, as plugin `pid`.
+fn stdio_host_request[fx: Effects](rt: Ambient[fx], pid: Int, method: Str, params: json.Value) -> json.Value ! Str uses (sync, fx) {
   match method {
-    "ambient/call_service" => rt.call_service(get_str(params, "name"), params.get("input") ?? json.Value.Null)
-    "ambient/get_service" => Ok(rt.get_service(get_str(params, "name")) ?? json.Value.Null)
+    "ambient/call_service" => rt.call_service_as(pid, get_str(params, "name"), params.get("input") ?? json.Value.Null)
+    "ambient/get_service" => {
+      rt.permit(pid, "call", get_str(params, "name"))?
+      Ok(rt.get_service(get_str(params, "name")) ?? json.Value.Null)
+    }
     "ambient/emit" => {
+      rt.permit(pid, "emit", get_str(params, "event"))?
       rt.emit(get_str(params, "event"), params.get("payload") ?? json.Value.Null)
       Ok(jbool(true))
     }
     _ => Err("method not found: ${method}")
   }
+}
+
+/// The contract a stdio plugin is held to: its manifest's, which must fit
+/// inside `cfg.grant` when there is one. The bridge's own `plugin_meta` service
+/// is added.
+fn stdio_contract(cfg: StdioPluginConfig, manifest: PluginManifest) -> PluginContract? ! Str {
+  let v = match manifest.contract {
+    Some(x) => x
+    None => {
+      if cfg.grant.is_some() { return Err("stdio plugin '${cfg.name}' has a grant but its manifest declares no contract") }
+      return Ok(None)
+    }
+  }
+  var c = parse_contract(v) ?? e => return Err("stdio plugin '${cfg.name}': ${e}")
+  match cfg.grant {
+    Some(g) => {
+      let over = beyond_grant(c, g)
+      if !over.is_empty() { return Err("stdio plugin '${cfg.name}' asks for more than it is granted: ${over.join(", ")}") }
+    }
+    None => {}
+  }
+  c.provides.push(ServiceContract{name: "plugin_meta:${cfg.name}"})
+  Ok(Some(c))
 }
 
 /// Mount an already-started stdio plugin onto `rt`. All declared services,
@@ -466,14 +499,22 @@ pub fn mount_stdio_bridge[fx: Effects](
   req_ch: Chan[ProcReq[fx]],
 ) -> StdioPluginHandle[fx] ! Str uses (sync, fx) {
   let shutdown_sent = Atomic.new(false)
+  let contract = stdio_contract(cfg, manifest) ?? e => {
+    req_ch.send(ProcReq.Shutdown)
+    return Err(e)
+  }
+  let self_pid = Atomic.new(0)
   req_ch.send(ProcReq.Host(handler: fn(method: Str, params: json.Value) -> json.Value ! Str uses sync, fx {
-    stdio_host_request(rt, method, params)
+    if self_pid.get() == 0 && contract.is_some() { return Err("plugin '${cfg.name}' is not active yet") }
+    stdio_host_request(rt, self_pid.get(), method, params)
   }))
-  let pid = rt.mount(PluginSpec{
+  let mounted = rt.mount(PluginSpec{
     name: cfg.name,
     coeffects: cfg.coeffects,
     config: cfg.config,
+    contract: contract,
     apply: fn(ctx: Context[fx]) -> () ! Str uses sync, fx {
+      self_pid.set(ctx.plugin_id)
       let _ = ctx.effect("stdio_shutdown:${cfg.name}", fn() {
         if !shutdown_sent.get() {
           shutdown_sent.set(true)
@@ -508,7 +549,12 @@ pub fn mount_stdio_bridge[fx: Effects](
       }
       Ok(())
     },
-  })?
+  })
+  let pid = mounted ?? e => {
+    // A mount refused before `apply` ran left no undo to stop the process.
+    if !shutdown_sent.get() { req_ch.send(ProcReq.Shutdown) }
+    return Err(e)
+  }
   Ok(StdioPluginHandle{
     plugin_id: pid,
     name: cfg.name,

@@ -1,0 +1,273 @@
+// Plugin contracts: what a plugin provides, what it may call, and the shape of
+// each service's input and output. A plugin with a contract is held to it; one
+// without (`PluginSpec.contract` None) is unrestricted, as before contracts.
+use std/json
+
+/// The shape of a JSON value: `Any` is not checked, `One` is a single value of
+/// a type, `Fields` is an object's fields as `(name, type)`. Types: `str`,
+/// `int`, `float`, `bool`, `list`, `object`, `any`; a final `?` makes a field
+/// optional (absent or null).
+pub enum Shape {
+  Any
+  One(kind: Str)
+  Fields(fields: List[(Str, Str)])
+}
+
+/// One service: its name (or a prefix, `tool:*`), and the shapes of its input
+/// and output. In `calls`, the shapes are what the caller sends and reads.
+pub struct ServiceContract {
+  pub name: Str
+  pub input: Shape = Shape.Any
+  pub output: Shape = Shape.Any
+}
+
+/// Everything a plugin may touch. Names may end in `*`.
+pub struct PluginContract {
+  pub provides: List[ServiceContract] = []
+  pub calls: List[ServiceContract] = []
+  pub emits: List[Str] = []
+  pub listens: List[Str] = []
+  pub intercepts: List[Str] = []
+}
+
+/// Who is calling a service: the plugin's name and id, or "" and 0 for the host.
+pub struct Caller {
+  pub plugin: Str = ""
+  pub plugin_id: Int = 0
+}
+
+/// Whether `name` is `pattern`, or starts with it up to a final `*`.
+pub fn name_matches(pattern: Str, name: Str) -> Bool {
+  if pattern.ends_with("*") {
+    return name.starts_with(pattern[0..pattern.len() - 1])
+  }
+  pattern == name
+}
+
+fn any_matches(patterns: List[Str], name: Str) -> Bool {
+  for p in patterns {
+    if name_matches(p, name) { return true }
+  }
+  false
+}
+
+fn find_contract(list: List[ServiceContract], name: Str) -> ServiceContract? {
+  for c in list {
+    if name_matches(c.name, name) { return Some(c) }
+  }
+  None
+}
+
+fn split_kind(kind: Str) -> (Str, Bool) {
+  if kind.ends_with("?") { (kind[0..kind.len() - 1], true) } else { (kind, false) }
+}
+
+fn known_kind(kind: Str) -> Bool {
+  match split_kind(kind).0 {
+    "str" | "int" | "float" | "bool" | "list" | "object" | "any" => true
+    _ => false
+  }
+}
+
+fn value_kind(v: json.Value) -> Str {
+  match v {
+    json.Value.Null => "null"
+    json.Value.Bool(_) => "bool"
+    json.Value.Int(_) => "int"
+    json.Value.Str(_) => "str"
+    json.Value.List(_) => "list"
+    json.Value.Object(_) => "object"
+    _ => "float"
+  }
+}
+
+/// Whether a value of kind `have` may stand where `want` is expected.
+fn kind_fits(have: Str, want: Str) -> Bool {
+  have == want || want == "any" || (have == "int" && want == "float")
+}
+
+/// The first way `v` differs from `shape`, or None.
+pub fn shape_error(shape: Shape, v: json.Value) -> Str? {
+  match shape {
+    Shape.Any => None
+    Shape.One(kind) => {
+      let (want, opt) = split_kind(kind)
+      let have = value_kind(v)
+      if kind_fits(have, want) || (opt && have == "null") { None } else { Some("want ${want}, got ${have}") }
+    }
+    Shape.Fields(fields) => {
+      if value_kind(v) != "object" { return Some("want object, got ${value_kind(v)}") }
+      for (name, kind) in fields {
+        let (want, opt) = split_kind(kind)
+        let have = match v.get(name) {
+          Some(x) => value_kind(x)
+          None => "null"
+        }
+        if have == "null" {
+          if !opt { return Some("field '${name}' is required") }
+        } else if !kind_fits(have, want) {
+          return Some("field '${name}': want ${want}, got ${have}")
+        }
+      }
+      None
+    }
+  }
+}
+
+/// The first reason a value of shape `from` may not be accepted as `to`, or
+/// None. A shape of `Any` on either side is not checked.
+pub fn shape_mismatch(from: Shape, to: Shape) -> Str? {
+  match (from, to) {
+    (Shape.Any, _) | (_, Shape.Any) => None
+    (Shape.One(a), Shape.One(b)) => {
+      let (ka, oa) = split_kind(a)
+      let (kb, ob) = split_kind(b)
+      if (kind_fits(ka, kb) || ka == "any") && (!oa || ob) { None } else { Some("${a} is not ${b}") }
+    }
+    (Shape.Fields(have), Shape.Fields(want)) => {
+      for (name, kb0) in want {
+        let (kb, ob) = split_kind(kb0)
+        var found = false
+        for (hn, ka0) in have {
+          if hn != name { continue }
+          found = true
+          let (ka, oa) = split_kind(ka0)
+          if !(kind_fits(ka, kb) || ka == "any") { return Some("field '${name}' is ${ka0}, want ${kb0}") }
+          if oa && !ob { return Some("field '${name}' is optional, but it is required") }
+        }
+        if !found && !ob { return Some("field '${name}' is missing") }
+      }
+      None
+    }
+    _ => Some("one is an object, the other a single value")
+  }
+}
+
+/// Why the caller's view of a service does not fit the provider's, or None.
+fn call_mismatch(want: ServiceContract, has: ServiceContract) -> Str? {
+  match shape_mismatch(want.input, has.input) {
+    Some(why) => return Some("input: ${why}")
+    None => {}
+  }
+  match shape_mismatch(has.output, want.output) {
+    Some(why) => Some("output: ${why}")
+    None => None
+  }
+}
+
+fn bad_shape(s: Shape) -> Str? {
+  let kinds = match s {
+    Shape.Any => []
+    Shape.One(k) => [k]
+    Shape.Fields(fs) => fs.map(fn(f) { f.1 })
+  }
+  for k in kinds {
+    if !known_kind(k) { return Some(k) }
+  }
+  None
+}
+
+/// An unknown type named in the contract, as an error, or None.
+fn contract_error(c: PluginContract) -> Str? {
+  for list in [c.provides, c.calls] {
+    for s in list {
+      for sh in [s.input, s.output] {
+        match bad_shape(sh) {
+          Some(k) => return Some("contract of '${s.name}': unknown type '${k}'")
+          None => {}
+        }
+      }
+    }
+  }
+  None
+}
+
+/// Whether every name `ask` matches is one `grant` matches.
+fn pattern_within(ask: Str, grant: Str) -> Bool {
+  if grant.ends_with("*") {
+    return ask.starts_with(grant[0..grant.len() - 1])
+  }
+  ask == grant
+}
+
+/// What `asked` declares beyond `grant`, one line each. The grant's shapes are
+/// not compared.
+pub fn beyond_grant(asked: PluginContract, grant: PluginContract) -> List[Str] {
+  let names = fn(l: List[ServiceContract]) -> List[Str] { l.map(fn(s) { s.name }) }
+  var out: List[Str] = []
+  for (what, ask, ok) in [
+    ("provide", names(asked.provides), names(grant.provides)),
+    ("call", names(asked.calls), names(grant.calls)),
+    ("emit", asked.emits, grant.emits),
+    ("listen to", asked.listens, grant.listens),
+    ("intercept", asked.intercepts, grant.intercepts),
+  ] {
+    for a in ask {
+      if !ok.any(fn(g) { pattern_within(a, g) }) { out.push("${what} '${a}'") }
+    }
+  }
+  out
+}
+
+fn parse_shape(v: json.Value?) -> Shape ! Str {
+  match v {
+    None => Ok(Shape.Any)
+    Some(json.Value.Str(k)) => Ok(Shape.One(kind: k))
+    Some(json.Value.Object(fs)) => {
+      var out: List[(Str, Str)] = []
+      for (name, t) in fs {
+        match t {
+          json.Value.Str(k) => out.push((name, k))
+          _ => return Err("field '${name}': its type must be a string")
+        }
+      }
+      Ok(Shape.Fields(fields: out))
+    }
+    _ => Err("a shape is a type name or an object of field types")
+  }
+}
+
+fn parse_services(v: json.Value?, key: Str) -> List[ServiceContract] ! Str {
+  var out: List[ServiceContract] = []
+  match v {
+    None => {}
+    Some(json.Value.List(items)) => {
+      for it in items {
+        match it {
+          json.Value.Str(s) => out.push(ServiceContract{name: s})
+          json.Value.Object(_) => {
+            let name = get_str(it, "name")
+            if name == "" { return Err("${key}: an entry has no name") }
+            let i = parse_shape(it.get("input")) ?? e => return Err("${key} '${name}' input: ${e}")
+            let o = parse_shape(it.get("output")) ?? e => return Err("${key} '${name}' output: ${e}")
+            out.push(ServiceContract{name: name, input: i, output: o})
+          }
+          _ => return Err("${key}: an entry is a name or an object")
+        }
+      }
+    }
+    _ => return Err("${key} must be a list")
+  }
+  Ok(out)
+}
+
+fn parse_names(v: json.Value?, key: Str) -> List[Str] ! Str {
+  Ok(parse_services(v, key)?.map(fn(s) { s.name }))
+}
+
+/// Parse a contract from JSON: `{"provides": [{"name", "input", "output"}],
+/// "calls": [...], "emits": [...], "listens": [...], "intercepts": [...]}`. A
+/// shape is a type name or an object of field types.
+pub fn parse_contract(v: json.Value) -> PluginContract ! Str {
+  let c = PluginContract{
+    provides: parse_services(v.get("provides"), "provides")?,
+    calls: parse_services(v.get("calls"), "calls")?,
+    emits: parse_names(v.get("emits"), "emits")?,
+    listens: parse_names(v.get("listens"), "listens")?,
+    intercepts: parse_names(v.get("intercepts"), "intercepts")?,
+  }
+  match contract_error(c) {
+    Some(e) => Err(e)
+    None => Ok(c)
+  }
+}

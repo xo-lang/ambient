@@ -119,6 +119,8 @@ pub struct PluginSpec[fx: Effects] {
   pub name: Str
   pub coeffects: CoeffectSpec = CoeffectSpec{}
   pub config: json.Value = json.Value.Object(fields: [])
+  /// What the plugin may touch; None leaves it unrestricted.
+  pub contract: PluginContract? = None
   pub apply: fn(Context[fx]) -> () ! Str uses (sync, fx)
 }
 

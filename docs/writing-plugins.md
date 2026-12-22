@@ -111,6 +111,7 @@ The plugin replies with its manifest. Every field is optional:
 - `events`: event bus topics the plugin wants forwarded to it.
 - `values`: static services mounted as-is (`ctx.provide`), for example `tool_schema:<name>`, `ui:theme` or `ui:panel:<name>`.
 - `meta`: any JSON, mounted as the service `plugin_meta:<config name>`.
+- `contract`: what the plugin provides and may touch, for example `{"provides":[{"name":"echo:upper","input":{"text":"str"},"output":"str"}],"calls":["core:upper"],"emits":["mail:new"],"listens":["completed"],"intercepts":["before_tool"]}`. A shape is a type (`str`, `int`, `float`, `bool`, `list`, `object`, `any`; a final `?` means optional) or an object of field types. `values` count as provided services.
 
 The plugin's mounted name always comes from `StdioPluginConfig.name`; a `name` in the manifest is ignored.
 
@@ -135,7 +136,7 @@ After the handshake a plugin can send these to the host. Requests carry an `id` 
 
 Each plugin request runs on its own host task, so a plugin may call back while a host request to it is still pending, even into one of its own services: the host then sends that service call to the plugin while the plugin waits for its own answer, so a plugin that calls back must keep reading and answering host requests while it waits. See [testdata/stdio-callback-plugin.sh](../testdata/stdio-callback-plugin.sh).
 
-A plugin can call any service the runtime has and emit any event; there are no per-plugin permissions yet, so only mount plugins you trust.
+A plugin with no `contract` can call any service the runtime has and emit any event. To limit one, set `StdioPluginConfig.grant`: the plugin then mounts only if its manifest declares a contract inside the grant, and the host refuses everything else. The process itself is not sandboxed, so only mount plugins you trust.
 
 When the plugin exits, every pending call fails with `stdio plugin exited`, and so does every later one until the plugin is disposed.
 
