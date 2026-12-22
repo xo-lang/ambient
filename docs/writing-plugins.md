@@ -141,3 +141,9 @@ A plugin with no `contract` can call any service the runtime has and emit any ev
 When the plugin exits, every pending call fails with `stdio plugin exited`, and so does every later one until the plugin is disposed.
 
 See [examples/stdio-plugin/plugin.sh](../examples/stdio-plugin/plugin.sh) for a minimal working example; the test `examples/stdio-plugin example plugin completes the protocol` in `ambient_test.xo` runs it.
+
+## Using a plugin that may not be there
+
+`ctx.has_service("other:thing")` says whether a mounted plugin answers that
+service now and your contract lets you call it. Use it to go on without an
+optional plugin; a service that is there and fails is still an error.

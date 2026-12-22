@@ -249,3 +249,35 @@ test "a stdio plugin is held to its contract and its grant" uses clock, fs, proc
     }
   }
 }
+
+test "has_service: only what is mounted, callable and in the contract" {
+  let rt = new_ambient()
+  let seen: Mutex[List[Bool]] = Mutex.new([])
+  let ask = PluginSpec{
+    name: "ask",
+    contract: Some(PluginContract{provides: [ServiceContract{name: "ask:now"}], calls: [ServiceContract{name: "a:x"}, ServiceContract{name: "a:gone"}]}),
+    apply: fn(ctx: Context[sync]) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("ask:now", fn(_v: json.Value) -> json.Value ! Str uses sync {
+        seen.with(fn(var l: List[Bool]) { l = ["a:x", "a:y", "a:gone"].map(fn(n) { ctx.has_service(n) }); 0 })
+        Ok(jbool(true))
+      })
+      Ok(())
+    },
+  }
+  let a = PluginSpec{
+    name: "a",
+    apply: fn(ctx: Context[sync]) -> () ! Str uses sync {
+      for n in ["a:x", "a:y"] { let _ = ctx.provide_fn(n, fn(v: json.Value) -> json.Value ! Str { Ok(v) }) }
+      Ok(())
+    },
+  }
+  let _ = rt.mount(ask)?
+  let _ = rt.call_service("ask:now", jobj([]))?
+  expect(seen.with(fn(l: List[Bool]) -> List[Bool] { l })) == [false, false, false]
+  let pid = rt.mount(a)?
+  let _ = rt.call_service("ask:now", jobj([]))?
+  expect(seen.with(fn(l: List[Bool]) -> List[Bool] { l })) == [true, false, false]
+  rt.dispose_plugin(pid)
+  let _ = rt.call_service("ask:now", jobj([]))?
+  expect(seen.with(fn(l: List[Bool]) -> List[Bool] { l })) == [false, false, false]
+}

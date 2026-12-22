@@ -842,6 +842,14 @@ pub fn (ctx: Context[fx]) call_service(name: Str, input: json.Value) -> json.Val
   ctx.rt.call_service_as(ctx.plugin_id, name, input)
 }
 
+/// Whether this plugin may call `name` and a mounted plugin answers it now:
+/// how a plugin uses another that may not be there.
+pub fn (ctx: Context[fx]) has_service(name: Str) -> Bool uses sync {
+  ctx.rt.permit(ctx.plugin_id, "call", name).is_ok() && ctx.rt.inner.with(fn(st: RuntimeInner[fx]) -> Bool {
+    st.service_fns.any(fn(f) { f.name == name && !is_draining_locked(st, f.owner_plugin) })
+  })
+}
+
 /// Subscribe to a named runtime event. Automatically unsubscribes on scope unwind.
 pub fn (ctx: Context[fx]) on(event: Str, handler: fn(json.Value) uses (sync, fx)) -> Int uses sync {
   if ctx.rt.permit(ctx.plugin_id, "listen to", event).is_err() { return 0 }
