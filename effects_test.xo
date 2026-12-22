@@ -1,0 +1,93 @@
+// A runtime whose plugins perform more than `sync`: handlers query SQLite
+// directly, with no worker task or channel (knowledgebase/designs/runtime-effects.md).
+use std/json
+use std/sql
+use std/sqlite
+
+/// A plugin that owns one table and serves it.
+fn notes_plugin(db: sql.Db[fs]) -> PluginSpec[(net.dial, fs)] {
+  PluginSpec{
+    name: "notes",
+    apply: fn(ctx: Context[(net.dial, fs)]) -> () ! Str uses sync, net.dial, fs {
+      let _ = db.exec("create table if not exists notes (id integer primary key, body text not null)") ?? e => return Err("migrate: ${e}")
+      let _ = ctx.provide_fn("notes:add", fn(inp: json.Value) -> json.Value ! Str uses sync, net.dial, fs {
+        let body = get_str(inp, "body")
+        if body == "" { return Err("body is required") }
+        let _ = db.exec("insert into notes (body) values (?)", [sql.str(body)]) ?? e => return Err("insert: ${e}")
+        ctx.emit("notes:added", inp)
+        Ok(jbool(true))
+      })
+      let _ = ctx.provide_fn("notes:count", fn(_inp: json.Value) -> json.Value ! Str uses sync, net.dial, fs {
+        let rows = db.query("select id from notes") ?? e => return Err("count: ${e}")
+        Ok(jint(rows.len()))
+      })
+      Ok(())
+    },
+  }
+}
+
+/// A plugin that performs only `sync`, written once for any runtime.
+fn counter_plugin[fx: Effects](hits: Atomic[Int]) -> PluginSpec[fx] {
+  PluginSpec{
+    name: "counter",
+    coeffects: require_services(["notes:add"]),
+    apply: fn(ctx: Context[fx]) -> () ! Str uses sync, fx {
+      let _ = ctx.on("notes:added", fn(_ev: json.Value) { let _ = hits.add(1) })
+      Ok(())
+    },
+  }
+}
+
+test "a service handler queries SQLite directly" {
+  let db = sql.open_driver(os.net, sqlite.driver(os.fs), ":memory:", max_open: 1)?
+  let rt: Ambient[(net.dial, fs)] = new_ambient_with()
+  let hits = Atomic.new(0)
+  let _ = rt.mount(counter_plugin(hits))?
+  let pid = rt.mount(notes_plugin(db))?
+  let _ = rt.call_service("notes:add", jobj([("body", jstr("one"))]))?
+  let _ = rt.call_service("notes:add", jobj([("body", jstr("two"))]))?
+  expect(rt.call_service("notes:count", jobj([]))?) == jint(2)
+  expect(hits.get()) == 2
+  expect(rt.call_service("notes:add", jobj([])).is_err()) == true
+  // Dispose and mount again: the services go, the rows stay.
+  rt.dispose_plugin(pid)
+  expect(rt.call_service("notes:count", jobj([])).is_err()) == true
+  let _ = rt.mount(notes_plugin(db))?
+  expect(rt.call_service("notes:count", jobj([]))?) == jint(2)
+  rt.shutdown()
+}
+
+test "concurrent calls reach SQLite handlers from many tasks" {
+  let db = sql.open_driver(os.net, sqlite.driver(os.fs), ":memory:", max_open: 1)?
+  let rt: Ambient[(net.dial, fs)] = new_ambient_with()
+  let _ = rt.mount(notes_plugin(db))?
+  let bad = Atomic.new(0)
+  scope sc {
+    for i in 0..8 {
+      sc.spawn(fn() {
+        for j in 0..10 {
+          if rt.call_service("notes:add", jobj([("body", jstr("${i}-${j}"))])).is_err() { let _ = bad.add(1) }
+        }
+      })
+    }
+  }
+  expect(bad.get()) == 0
+  expect(rt.call_service("notes:count", jobj([]))?) == jint(80)
+}
+
+test "a stdio plugin mounts on a runtime that does I/O and calls a SQLite service" uses clock, fs, net.dial, proc {
+  let db = sql.open_driver(os.net, sqlite.driver(os.fs), ":memory:", max_open: 1)?
+  let rt: Ambient[(net.dial, fs)] = new_ambient_with()
+  let _ = rt.mount(notes_plugin(db))?
+  let cfg = StdioPluginConfig{name: "echo", command: "./examples/stdio-plugin/plugin.sh"}
+  let (child, manifest, req_ch) = start_stdio_plugin_for(rt, os.proc, os.clock, cfg)?
+  scope sc {
+    sc.spawn(fn() { run_stdio_plugin_actor(child, os.clock, req_ch, cfg.timeout_ms) })
+    let handle = mount_stdio_bridge(rt, cfg, manifest, req_ch)?
+    expect(manifest.services.is_empty()) == false
+    // What a plugin's own `ambient/call_service` request runs.
+    let _ = stdio_host_request(rt, "ambient/call_service", jobj([("name", jstr("notes:add")), ("input", jobj([("body", jstr("x"))]))]))?
+    expect(rt.call_service("notes:count", jobj([]))?) == jint(1)
+    rt.dispose_plugin(handle.plugin_id)
+  }
+}

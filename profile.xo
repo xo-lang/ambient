@@ -20,9 +20,9 @@ pub struct ProfileLayer {
 }
 
 /// Factory constructing a `PluginSpec` from its merged JSON configuration.
-pub struct PluginFactory {
+pub struct PluginFactory[fx: Effects] {
   pub name: Str
-  pub build: fn(json.Value) -> PluginSpec uses sync
+  pub build: fn(json.Value) -> PluginSpec[fx] uses sync
 }
 
 /// Summary of actions taken by `reconcile_profile`.
@@ -139,12 +139,12 @@ pub fn new_profile_state() -> ProfileState {
 /// - Disposes previously mounted plugins that are now absent or `enabled: false`.
 /// - Transactionally reconfigures mounted plugins whose merged config changed.
 /// - Mounts newly enabled plugins via `factories`.
-pub fn reconcile_profile(
-  rt: Ambient,
+pub fn reconcile_profile[fx: Effects](
+  rt: Ambient[fx],
   var ps: ProfileState,
-  factories: Map[Str, PluginFactory],
+  factories: Map[Str, PluginFactory[fx]],
   rows: List[PluginRow],
-) -> ReconcileReport ! Str uses sync {
+) -> ReconcileReport ! Str uses (sync, fx) {
   var desired: Map[Str, PluginRow] = {}
   var desired_order: List[Str] = []
   for row in rows {

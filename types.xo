@@ -115,11 +115,11 @@ pub fn eval_coeffects(
 }
 
 /// Declarative definition of a mountable plugin.
-pub struct PluginSpec {
+pub struct PluginSpec[fx: Effects] {
   pub name: Str
   pub coeffects: CoeffectSpec = CoeffectSpec{}
   pub config: json.Value = json.Value.Object(fields: [])
-  pub apply: fn(Context) -> () ! Str uses sync
+  pub apply: fn(Context[fx]) -> () ! Str uses (sync, fx)
 }
 
 /// Introspectable runtime snapshot of one mounted plugin (including exact

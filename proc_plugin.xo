@@ -53,14 +53,14 @@ pub struct PluginManifest {
 /// Everything the stdio actor reacts to, on one channel: host calls from the
 /// bridge, and (internal) lines read from the plugin, answers to the plugin's
 /// own requests, the host handler, and timeout ticks from the actor's tasks.
-enum ProcReq {
+enum ProcReq[fx: Effects] {
   Call(method: Str, params: json.Value, reply: Chan[Result[json.Value, Str]])
   Notify(method: Str, params: json.Value)
   Shutdown
   Line(text: Str)
   Eof(reason: Str)
   Answer(id: json.Value, result: Result[json.Value, Str])
-  Host(handler: fn(Str, json.Value) -> json.Value ! Str uses sync)
+  Host(handler: fn(Str, json.Value) -> json.Value ! Str uses (sync, fx))
   Tick
 }
 
@@ -75,11 +75,11 @@ struct PendingCall {
 const STDIO_TICK = 100ms
 
 /// Live handle to a mounted out-of-process stdio plugin.
-pub struct StdioPluginHandle {
+pub struct StdioPluginHandle[fx: Effects] {
   pub plugin_id: Int
   pub name: Str
   pub manifest: PluginManifest
-  req_ch: Chan[ProcReq]
+  req_ch: Chan[ProcReq[fx]]
 }
 
 fn proc_rpc_req_line(id: Int, method: Str, params: json.Value) -> Str {
@@ -221,7 +221,7 @@ fn proc_rpc_result_line(id: json.Value, result: Result[json.Value, Str]) -> Str 
 
 /// Reads the plugin's stdout a line at a time onto the actor's channel until
 /// the plugin exits (or is killed at shutdown).
-fn stdio_reader_task(child: Child, req_ch: Chan[ProcReq]) uses proc {
+fn stdio_reader_task[fx: Effects](child: Child, req_ch: Chan[ProcReq[fx]]) uses proc {
   while true {
     match child.read_line() {
       Ok(Some(s)) => {
@@ -243,7 +243,7 @@ fn stdio_reader_task(child: Child, req_ch: Chan[ProcReq]) uses proc {
 }
 
 /// Wakes the actor every STDIO_TICK so it can time out pending calls.
-fn stdio_ticker_task(clock: Clock, req_ch: Chan[ProcReq], stop: Atomic[Bool]) uses clock {
+fn stdio_ticker_task[fx: Effects](clock: Clock, req_ch: Chan[ProcReq[fx]], stop: Atomic[Bool]) uses clock {
   while !stop.get() {
     clock.sleep(STDIO_TICK)
     if !stop.get() {
@@ -261,12 +261,12 @@ fn stdio_ticker_task(clock: Clock, req_ch: Chan[ProcReq], stop: Atomic[Bool]) us
 /// (`ambient/call_service`, `ambient/get_service`, `ambient/emit`) run on their
 /// own tasks, so a plugin may call back into the host, even into its own
 /// services, while a host call to it is still pending.
-pub fn run_stdio_plugin_actor(
+pub fn run_stdio_plugin_actor[fx: Effects](
   child: Child,
   clock: Clock,
-  req_ch: Chan[ProcReq],
+  req_ch: Chan[ProcReq[fx]],
   timeout_ms: Int,
-) uses (clock, proc) {
+) uses (clock, proc, sync, fx) {
   let dur_ms = if timeout_ms > 0 { timeout_ms } else { 20000 }
   let stop = Atomic.new(false)
   let live = Atomic.new(0)
@@ -282,7 +282,7 @@ pub fn run_stdio_plugin_actor(
       stdio_ticker_task(clock, req_ch, stop)
     })
 
-    var host: (fn(Str, json.Value) -> json.Value ! Str uses sync)? = None
+    var host: (fn(Str, json.Value) -> json.Value ! Str uses (sync, fx))? = None
     var pending: Map[Int, PendingCall] = {}
     var rpc_id = 10
     var dead = ""
@@ -406,7 +406,18 @@ pub fn start_stdio_plugin(
   proc: Proc,
   clock: Clock,
   cfg: StdioPluginConfig,
-) -> (Child, PluginManifest, Chan[ProcReq]) ! Str uses (clock, proc) {
+) -> (Child, PluginManifest, Chan[ProcReq[sync]]) ! Str uses (clock, proc) {
+  start_stdio_plugin_for(new_ambient(), proc, clock, cfg)
+}
+
+/// `start_stdio_plugin` for a runtime whose plugins perform more than `sync`:
+/// the channel returned mounts only on a runtime with `rt`'s effects.
+pub fn start_stdio_plugin_for[fx: Effects](
+  rt: Ambient[fx],
+  proc: Proc,
+  clock: Clock,
+  cfg: StdioPluginConfig,
+) -> (Child, PluginManifest, Chan[ProcReq[fx]]) ! Str uses (clock, proc) {
   if cfg.command.trim() == "" {
     return Err("stdio plugin '${cfg.name}' missing command")
   }
@@ -427,12 +438,12 @@ pub fn start_stdio_plugin(
     }
   }
   let manifest = parse_plugin_manifest(manifest_v)
-  let req_ch: Chan[ProcReq] = Chan.new(32)
+  let req_ch: Chan[ProcReq[fx]] = Chan.new(32)
   Ok((child, manifest, req_ch))
 }
 
 /// Answers a request a stdio plugin sends to the host.
-fn stdio_host_request(rt: Ambient, method: Str, params: json.Value) -> json.Value ! Str uses sync {
+fn stdio_host_request[fx: Effects](rt: Ambient[fx], method: Str, params: json.Value) -> json.Value ! Str uses (sync, fx) {
   match method {
     "ambient/call_service" => rt.call_service(get_str(params, "name"), params.get("input") ?? json.Value.Null)
     "ambient/get_service" => Ok(rt.get_service(get_str(params, "name")) ?? json.Value.Null)
@@ -448,21 +459,21 @@ fn stdio_host_request(rt: Ambient, method: Str, params: json.Value) -> json.Valu
 /// interceptor hooks, event listeners, and metadata are registered on the plugin's
 /// `EffectScope`, and disposing the plugin automatically sends `Shutdown` to the
 /// actor to terminate and reap the child process.
-pub fn mount_stdio_bridge(
-  rt: Ambient,
+pub fn mount_stdio_bridge[fx: Effects](
+  rt: Ambient[fx],
   cfg: StdioPluginConfig,
   manifest: PluginManifest,
-  req_ch: Chan[ProcReq],
-) -> StdioPluginHandle ! Str uses sync {
+  req_ch: Chan[ProcReq[fx]],
+) -> StdioPluginHandle[fx] ! Str uses (sync, fx) {
   let shutdown_sent = Atomic.new(false)
-  req_ch.send(ProcReq.Host(handler: fn(method: Str, params: json.Value) -> json.Value ! Str uses sync {
+  req_ch.send(ProcReq.Host(handler: fn(method: Str, params: json.Value) -> json.Value ! Str uses sync, fx {
     stdio_host_request(rt, method, params)
   }))
   let pid = rt.mount(PluginSpec{
     name: cfg.name,
     coeffects: cfg.coeffects,
     config: cfg.config,
-    apply: fn(ctx: Context) -> () ! Str uses sync {
+    apply: fn(ctx: Context[fx]) -> () ! Str uses sync, fx {
       let _ = ctx.effect("stdio_shutdown:${cfg.name}", fn() {
         if !shutdown_sent.get() {
           shutdown_sent.set(true)
