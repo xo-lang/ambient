@@ -51,11 +51,9 @@ fn any_matches(patterns: List[Str], name: Str) -> Bool {
   false
 }
 
+/// The entry for `name`: its own, else the first pattern that matches.
 fn find_contract(list: List[ServiceContract], name: Str) -> ServiceContract? {
-  for c in list {
-    if name_matches(c.name, name) { return Some(c) }
-  }
-  None
+  list.find(fn(c) { c.name == name }) ?? return list.find(fn(c) { name_matches(c.name, name) })
 }
 
 fn split_kind(kind: Str) -> (Str, Bool) {

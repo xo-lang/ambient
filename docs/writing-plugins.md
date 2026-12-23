@@ -9,19 +9,19 @@ Ambient supports two kinds of plugins:
 
 ## 1. In-Process Xo Plugins
 
-Every plugin implements `apply(ctx: ambient.Context) -> () ! Str uses sync`. Everything registered through `ctx` is automatically tracked on the plugin's `EffectScope` and unwound in strict LIFO order if the plugin is disposed, deactivated by a coeffect mismatch, or rolled back on error.
+Every plugin implements `apply(ctx: ambient.Context[sync]) -> () ! Str uses sync`. Everything registered through `ctx` is automatically tracked on the plugin's `EffectScope` and unwound in strict LIFO order if the plugin is disposed, deactivated by a coeffect mismatch, or rolled back on error.
 
 ```xo
 use github.com/xo-lang/ambient
 use std/json
 
-pub fn greeting_plugin() -> ambient.PluginSpec {
+pub fn greeting_plugin() -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "greeting",
     coeffects: ambient.CoeffectSpec{
       forbidden_labels: {"mode": "silent"},
     },
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       // Register a callable service (higher priority shadows lower priority)
       let _ = ctx.provide_fn("greet", fn(inp: json.Value) -> json.Value ! Str uses sync {
         let who = ambient.get_str(inp, "name")
@@ -37,7 +37,7 @@ pub fn greeting_plugin() -> ambient.PluginSpec {
       let _ = ctx.on("completed", fn(_ev: json.Value) {})
 
       // Register any custom revertible side effect
-      let _ = ctx.effect(fn() {
+      let _ = ctx.effect("cleanup", fn() {
         // runs automatically on plugin dispose / deactivate
       })
       Ok(())
@@ -142,7 +142,76 @@ When the plugin exits, every pending call fails with `stdio plugin exited`, and 
 
 See [examples/stdio-plugin/plugin.sh](../examples/stdio-plugin/plugin.sh) for a minimal working example; the test `examples/stdio-plugin example plugin completes the protocol` in `ambient_test.xo` runs it.
 
-## Using a plugin that may not be there
+## 3. Handlers that do I/O
+
+`new_ambient()` makes a runtime for in-memory work (`sync`). To let handlers use
+the network or files, name those effects in the runtime's type:
+
+```xo
+use github.com/xo-lang/ambient
+use std/json
+
+pub fn notes_plugin(files: Fs) -> ambient.PluginSpec[fs] {
+  ambient.PluginSpec{
+    name: "notes",
+    apply: fn(ctx: ambient.Context[fs]) -> () ! Str uses (sync, fs) {
+      let _ = ctx.provide_fn("notes:read", fn(inp: json.Value) -> json.Value ! Str uses (sync, fs) {
+        let text = files.read_text("notes/${ambient.get_str(inp, "name")}.txt") ?? e => return Err("${e}")
+        Ok(ambient.jstr(text))
+      })
+      Ok(())
+    },
+  }
+}
+
+pub fn start(files: Fs) -> ambient.Ambient[fs] ! Str uses (sync, fs) {
+  let rt: ambient.Ambient[fs] = ambient.new_ambient_with()
+  let _ = rt.mount(notes_plugin(files))?
+  Ok(rt)
+}
+```
+
+- `mount`, `call_service`, `emit` and whatever else can run a plugin's code then
+  perform those effects too.
+- An undo (`ctx.effect`) stays `uses sync`: disposing never waits for I/O.
+- `emit` runs listeners one after another, so a slow one holds up the caller.
+
+## 4. Contracts
+
+A plugin with a `contract` is held to it:
+
+```xo
+use github.com/xo-lang/ambient
+
+pub fn add_contract() -> ambient.PluginContract {
+  ambient.PluginContract{
+    provides: [ambient.ServiceContract{
+      name: "tasks:add",
+      input: ambient.Shape.Fields(fields: [("title", "str"), ("note", "str?")]),
+      output: ambient.Shape.One(kind: "int"),
+    }],
+    calls: [ambient.ServiceContract{name: "users:get"}],
+    emits: ["tasks:added"],
+  }
+}
+```
+
+- Mounting fails when a declared service is not provided, when `apply` does
+  something undeclared, or when a caller's shapes do not fit the provider's.
+- Later, an undeclared call is an error that names both plugins. An undeclared
+  emit, listen, provide or intercept does nothing. All show in `rt.status()`.
+- Each call's input is checked against the provider's shape.
+- A name may end in `*`. A service's own entry comes before a pattern.
+- A contract is no sandbox: a compiled-in plugin shares the process.
+
+## 5. Unmounting while work is running
+
+`rt.dispose_plugin(pid)` undoes a plugin at once. `rt.retire_plugin(pid, clock)`
+stops new work first, waits up to 10 s for running handlers, also those of
+plugins it mounted, and then disposes. If they do not finish, the plugin goes on
+and you get an error. A handler must not retire its own plugin.
+
+## 6. Using a plugin that may not be there
 
 `ctx.has_service("other:thing")` says whether a mounted plugin answers that
 service now and your contract lets you call it. Use it to go on without an

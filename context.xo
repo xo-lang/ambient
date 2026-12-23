@@ -277,23 +277,43 @@ fn (rt: Ambient[fx]) dispose_quiet(pid: Int) -> Bool uses sync {
 /// How often `retire_plugin` looks whether the running handlers finished.
 const DRAIN_POLL = 2ms
 
-/// Dispose a plugin once its running handlers finish: new calls, events and
-/// hooks skip it at once (a service it shadowed serves again), and its effects
-/// unwind only when nothing of it runs. If something still runs after `within`,
-/// the plugin takes work again and an error says so; `dispose_plugin` never
-/// waits. A handler must not retire its own plugin: it would wait for itself.
+/// Dispose a plugin once its running handlers finish, and those of the plugins
+/// it mounted: new calls, events and hooks skip it at once (a service it
+/// shadowed serves again), and its effects unwind only when nothing of it runs.
+/// The plugins it mounted go on until its own handlers, which may need them, are
+/// done. If something still runs after `within`, all take work again and an
+/// error says so; `dispose_plugin` never waits. A handler must not retire its
+/// own plugin or one that mounted it: it would wait for itself.
 pub fn (rt: Ambient[fx]) retire_plugin(pid: Int, clock: Clock[clock], within: Duration = 10s) -> () ! Str uses (clock, sync, fx) {
-  let node = rt.set_draining(pid, true) ?? return Err("plugin not found or disposed: ${pid}")
   let until = clock.now() + within
-  while node.busy.get() > 0 {
-    if clock.now() >= until {
-      let _ = rt.set_draining(pid, false)
-      return Err("plugin '${node.spec.name}' still has ${node.busy.get()} running after ${within}; not disposed")
+  var family = [pid]
+  var i = 0
+  while i < family.len() {
+    let node = rt.set_draining(family[i], true) ?? {
+      if i == 0 { return Err("plugin not found or disposed: ${pid}") }
+      i = i + 1
+      continue
     }
-    clock.sleep(DRAIN_POLL)
+    while node.busy.get() > 0 {
+      if clock.now() >= until {
+        for id in family { let _ = rt.set_draining(id, false) }
+        return Err("plugin '${node.spec.name}' still has ${node.busy.get()} running after ${within}; not disposed")
+      }
+      clock.sleep(DRAIN_POLL)
+    }
+    // Only now: a handler of it may have mounted one.
+    for id in rt.children(family[i]) { family.push(id) }
+    i = i + 1
   }
   rt.dispose_plugin(pid)
   Ok(())
+}
+
+/// The plugins that `pid` mounted and that are not disposed.
+fn (rt: Ambient[fx]) children(pid: Int) -> List[Int] uses sync {
+  rt.inner.with(fn(st: RuntimeInner[fx]) -> List[Int] {
+    st.plugin_order.filter(fn(id) { st.plugins.get(id).map(fn(n) { n.parent_id == pid && !is_state_disposed(n.state) }) ?? false })
+  })
 }
 
 fn (rt: Ambient[fx]) set_draining(pid: Int, on: Bool) -> PluginNode[fx]? uses sync {

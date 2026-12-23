@@ -96,3 +96,25 @@ test "ctx.run counts as a handler, and does nothing once the plugin is gone" use
   rt.retire_plugin(pid, os.clock)?
   expect(ctx.run(fn() -> Int { 7 })) == None
 }
+
+test "retire waits for a child's running call too" uses clock {
+  let (started, go) = (Chan[Int].new(1), Chan[Int].new(1))
+  let (undone, seen) = (Atomic.new(0), Atomic.new(-1))
+  let rt = new_ambient()
+  let pid = rt.mount(PluginSpec{name: "parent", apply: fn(ctx: Context) -> () ! Str uses sync {
+    let _ = ctx.fork(slow_plugin(started, go, undone, seen))?
+    Ok(())
+  }})?
+  scope sc {
+    sc.spawn(fn() { let _ = rt.call_service("slow:go", jstr("x")).is_ok() })
+    let _ = started.recv()
+    let got = rt.retire_plugin(pid, os.clock, 20ms)
+    expect(got) == Err("plugin 'slow' still has 1 running after 20ms; not disposed")
+    expect(undone.get()) == 0
+    // Both take work again.
+    expect(rt.run_pipeline("shape", jstr("plain"))?) == jstr("slow")
+    go.send(1)
+  }
+  rt.retire_plugin(pid, os.clock)?
+  expect(undone.get()) == 1
+}

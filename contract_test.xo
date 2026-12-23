@@ -258,7 +258,10 @@ test "has_service: only what is mounted, callable and in the contract" {
     contract: Some(PluginContract{provides: [ServiceContract{name: "ask:now"}], calls: [ServiceContract{name: "a:x"}, ServiceContract{name: "a:gone"}]}),
     apply: fn(ctx: Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide_fn("ask:now", fn(_v: json.Value) -> json.Value ! Str uses sync {
-        seen.with(fn(var l: List[Bool]) { l = ["a:x", "a:y", "a:gone"].map(fn(n) { ctx.has_service(n) }); 0 })
+        seen.with(fn(var l: List[Bool]) {
+          l = ["a:x", "a:y", "a:gone"].map(fn(n) { ctx.has_service(n) })
+          0
+        })
         Ok(jbool(true))
       })
       Ok(())
@@ -280,4 +283,17 @@ test "has_service: only what is mounted, callable and in the contract" {
   rt.dispose_plugin(pid)
   let _ = rt.call_service("ask:now", jobj([]))?
   expect(seen.with(fn(l: List[Bool]) -> List[Bool] { l })) == [false, false, false]
+}
+
+test "a service's own entry comes before a pattern, in any order" {
+  let rt = new_ambient()
+  let one = ServiceContract{name: "tool:add", input: Shape.Fields(fields: [("n", "int")])}
+  for provides in [[ServiceContract{name: "tool:*"}, one], [one, ServiceContract{name: "tool:*"}]] {
+    let pid = rt.mount(PluginSpec{name: "tools", contract: Some(PluginContract{provides: provides}), apply: fn(ctx: Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("tool:add", fn(v: json.Value) -> json.Value ! Str { Ok(v) })
+      Ok(())
+    }})?
+    expect(rt.call_service("tool:add", jobj([("n", jstr("x"))]))) == Err("bad input for 'tool:add': field 'n': want int, got str")
+    rt.dispose_plugin(pid)
+  }
 }

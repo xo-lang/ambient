@@ -1,11 +1,12 @@
 # Checking and testing
 
-Last verified: 2026-12-22 (xo 0.63.2, darwin/arm64)
+Last verified: 2026-12-23 (xo 0.63.2 and 0.65.3, darwin/arm64 and linux/arm64)
 
 ```sh
 XO_WARNINGS=all xo check ./...
 xo test --real ./...
 scripts/crash_test.sh        # real processes: started together, and killed; about 15 s
+scripts/docs_test.sh         # the examples in README.md and docs/ compile
 ```
 
 `./...` leaves out `testdata/`; the crash test builds `testdata/crash`.

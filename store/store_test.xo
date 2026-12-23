@@ -64,3 +64,16 @@ test "a migration that fails changes nothing, and an old one is refused" uses cl
   expect(st.migrate("tasks", [("00001_z.sql", "-- +goose Up\nCREATE TABLE tasks_z (n INTEGER);\n"), ("00002_a.sql", ONE)])) == Err("store: tasks: 00001_z.sql is older than version 2, which has run")
   st.close()?
 }
+
+test "a new database is its owner's to read, and an old one keeps its mode" uses clock, fs, net.dial, log {
+  let dir = temp(os.fs, os.clock, "mode")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let st = open(os.net, os.fs, os.clock, "${dir}/a.db")?
+  st.migrate("tasks", [("00001_a.sql", ONE)])?
+  for f in os.fs.read_dir(dir)? { expect((f.name, os.fs.mode(f.path)? & 0o077)) == (f.name, 0) }
+  st.close()?
+  os.fs.set_mode("${dir}/a.db", 0o640)?
+  let again = open(os.net, os.fs, os.clock, "${dir}/a.db")?
+  expect(os.fs.mode("${dir}/a.db")? & 0o777) == 0o640
+  again.close()?
+}

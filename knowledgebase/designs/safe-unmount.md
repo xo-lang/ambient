@@ -20,6 +20,8 @@ is half removed.
   `Context.run`, so it is waited for and never starts on a retired plugin.
 - Plugins that depend on the retired one stay active until it is disposed.
   Their calls to it fail meanwhile.
+- Plugins that the plugin mounted are waited for too, after it: its running
+  handlers may still need them.
 - Waiting polls every 2 ms.
 
 Tests: `retire_test.xo`.

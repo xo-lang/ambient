@@ -174,10 +174,14 @@ test "two buses on one file deliver each event once while tasks publish" uses cl
   let _ = rt2.mount(inbox_plugin(st2, bus2, Mutex.new("")))?
   scope sc {
     for b in [bus, bus2] {
-      sc.spawn(fn() { b.run(stop, fn(e: Str) { errs.with(fn(var l: List[Str]) {
-        l.push(e)
-        0
-      }) }, 20ms) })
+      sc.spawn(fn() {
+        b.run(stop, fn(e: Str) {
+          errs.with(fn(var l: List[Str]) {
+            l.push(e)
+            0
+          })
+        }, 20ms)
+      })
     }
     scope pubs {
       for i in 0..4 {
@@ -185,10 +189,12 @@ test "two buses on one file deliver each event once while tasks publish" uses cl
           for j in 0..25 {
             match add(rt, "${i}.${j}") {
               Ok(_) => {}
-              Err(e) => { errs.with(fn(var l: List[Str]) {
-                l.push(e)
-                0
-              }) }
+              Err(e) => {
+                errs.with(fn(var l: List[Str]) {
+                  l.push(e)
+                  0
+                })
+              }
             }
           }
         })

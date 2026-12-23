@@ -13,12 +13,25 @@ pub struct Store {
 
 /// Opens (or creates) the database file at `path`: WAL, foreign keys on, writers
 /// wait up to 5 s for each other. A transaction takes the write lock when it
-/// begins, so it never fails halfway for another writer.
+/// begins, so it never fails halfway for another writer. A new file is only its
+/// owner's to read and write (0600); one that is there keeps its mode.
 pub fn open(net: Net, fs_: Fs, clock_: Clock[clock], path: Str) -> Store ! Str uses (net.dial, fs) {
   if path == "" || path.contains("?") || path.contains("%") { return Err("store: bad database path '${path}'") }
+  own(fs_, path)
   let dsn = "file:${path}?_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=5000&_foreign_keys=1&_txlock=immediate"
   let db = sql.open_driver(net, sqlite.driver(fs_), dsn, max_open: 4) ?? e => return Err("store: open ${path}: ${e}")
   Ok(Store{db: db, clock: clock_, committed: Chan.new(1)})
+}
+
+/// Creates the file before SQLite does, which would let everyone read it. SQLite
+/// gives the files beside it the same mode.
+fn own(files: Fs, path: Str) uses fs {
+  // ":memory:" is no file.
+  if path.starts_with(":") { return }
+  // It is there, or cannot be made: then opening it says why.
+  let f = files.create_new(path) ?? _ => return
+  f.close().ignore_err("it is empty")
+  files.set_mode(path, 0o600).ignore_err("a system without modes")
 }
 
 pub fn (s: Store) close() -> () ! Str uses (net.dial, fs) {

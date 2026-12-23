@@ -15,6 +15,8 @@ in `apply`, may create only tables named after itself (`tasks`,
 - Migrations run in one transaction, so processes that start together on a
   new file wait for each other. `std/migrate` takes no lock on SQLite (10 of
   240 such starts failed), so only its parser is used.
+- A new database file has the mode 0600: it holds what every plugin stores.
+  SQLite alone would let every account of the machine read it.
 - The table names are checked in `CREATE TABLE` only. Nothing stops a
   plugin's query from reading another's table; the rule in
   [application-core.md](application-core.md) is for reviewers.
