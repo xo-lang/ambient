@@ -1,7 +1,7 @@
 # Plugin contracts: what a plugin provides and may touch
 
 Status: Accepted (owner, 2026-12-22, with `Context.rt` made private;
-prototyped on branch `effects-prototype`, not released)
+released in v0.2.0)
 
 ## Problem
 

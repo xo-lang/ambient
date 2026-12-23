@@ -1,7 +1,6 @@
 # Safe unmount
 
-Status: Accepted (owner, 2026-12-22, as part of v0.2; prototyped on branch
-`effects-prototype`, not released)
+Status: Accepted (owner, 2026-12-22; released in v0.2.0)
 
 `dispose_plugin` undoes a plugin's effects at once, even while one of its
 handlers runs. With handlers that write to a database, that can close what a

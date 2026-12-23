@@ -1,6 +1,6 @@
 # `store` and `events`: one database, durable events
 
-Status: Accepted 2026-12-22 (built on branch `effects-prototype`; not released)
+Status: Accepted 2026-12-22 (released in v0.2.0)
 
 Two optional packages. An application that imports neither links no SQLite.
 

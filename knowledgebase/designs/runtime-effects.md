@@ -1,7 +1,7 @@
 # Runtime effects: plugins that do I/O in their handlers
 
 Status: Accepted (owner, 2026-12-22, including the breaking v0.2;
-prototyped on branch `effects-prototype`, not released)
+released in v0.2.0)
 
 ## Problem
 
