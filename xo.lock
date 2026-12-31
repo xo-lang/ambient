@@ -1,0 +1,9 @@
+# xo.lock: content hashes of the module versions this module builds with,
+# and the effects each module may reach (decision 0156).
+# Written by the xo toolchain (xo get, xo mod tidy, xo mod accept-effects); do not edit (core 4.3).
+github.com/xo-lang/x/hash v0.1.0 h1:up7fgms/ainZ3dlV4+MAkLmdmdQSsGNUBkkp/DphnKA=
+github.com/xo-lang/x/hash v0.1.0/xo.mod h1:85lXinPEWVRE6esY5FuEgNIWNFg0Wozlk0I52J7hdK4=
+github.com/xo-lang/x/migrate v0.1.0 h1:5MM4n/YJzBW7nBB35OYSD11CoyWFhOLusdmehUEz7pw=
+github.com/xo-lang/x/migrate v0.1.0/xo.mod h1:UBZ+rVVUQLAmwSBVjszbXvvr8R/4ahxznPYHFHZ554o=
+github.com/xo-lang/x/hash effects rand
+github.com/xo-lang/x/migrate effects clock,fs,log,net.dial

@@ -1,6 +1,6 @@
 // One SQLite file shared by an application's plugins: each plugin migrates its
 // own tables, and a change is one transaction.
-use std/migrate
+use github.com/xo-lang/x/migrate
 use std/sql
 use std/sqlite
 
